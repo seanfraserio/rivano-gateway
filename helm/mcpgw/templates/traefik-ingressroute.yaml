@@ -1,0 +1,37 @@
+{{- if .Values.traefik.ingressRoute.enabled }}
+{{- $ir := .Values.traefik.ingressRoute }}
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: {{ include "mcpgw.fullname" . }}
+  labels:
+    {{- include "mcpgw.labels" . | nindent 4 }}
+spec:
+  entryPoints:
+    {{- toYaml $ir.entryPoints | nindent 4 }}
+  routes:
+    - kind: Rule
+      match: {{ $ir.matchOverride | default (printf "Host(`%s`)" $ir.host) | quote }}
+      services:
+        # Traefik streams responses (no buffering), so SSE passes through; ensure
+        # the entrypoint's responding/forwarding timeouts are long enough.
+        - name: {{ include "mcpgw.fullname" . }}
+          port: {{ .Values.service.port }}
+      {{- with $ir.middlewares }}
+      middlewares:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if $ir.tls.enabled }}
+  {{- if or $ir.tls.secretName $ir.tls.certResolver }}
+  tls:
+    {{- with $ir.tls.secretName }}
+    secretName: {{ . | quote }}
+    {{- end }}
+    {{- with $ir.tls.certResolver }}
+    certResolver: {{ . | quote }}
+    {{- end }}
+  {{- else }}
+  tls: {}
+  {{- end }}
+  {{- end }}
+{{- end }}

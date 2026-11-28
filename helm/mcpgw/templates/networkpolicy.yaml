@@ -1,0 +1,62 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mcpgw.fullname" . }}
+  labels:
+    {{- include "mcpgw.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "mcpgw.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if $np.egress.enabled }}
+    - Egress
+    {{- end }}
+  ingress:
+    - from:
+        {{- if $np.ingress.from }}
+        {{- toYaml $np.ingress.from | nindent 8 }}
+        {{- else }}
+        # No sources configured: any pod in the cluster may reach the gateway
+        # port. Narrow this with networkPolicy.ingress.from in production.
+        - namespaceSelector: {}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ include "mcpgw.targetPort" . }}
+    {{- with $np.extraIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- if $np.egress.enabled }}
+  egress:
+    {{- if $np.egress.dns.enabled }}
+    # DNS resolution for upstreams and service names.
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    {{- if eq .Values.rateLimitStore.type "redis" }}
+    {{- if $np.egress.redisTo }}
+    - to:
+        {{- toYaml $np.egress.redisTo | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $np.egress.redisPort }}
+    {{- else }}
+    - ports:
+        - protocol: TCP
+          port: {{ $np.egress.redisPort }}
+    {{- end }}
+    {{- end }}
+    {{- with $np.egress.extraRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}

@@ -1,0 +1,289 @@
+# configs/example.yaml — annotated reference config.
+#
+# Required sections: listen, upstreams, routes, policy, telemetry, audit.
+# Optional sections (uncommented to opt-in): tls, auth, identity,
+# input_rate_limit, audit.sinks, default_upstream, policy.default_action,
+# guardrails.
+
+# SECURITY: the `auth:` section below is commented out, so this example accepts
+# UNAUTHENTICATED requests. It therefore binds to loopback only. Before exposing
+# the gateway on 0.0.0.0 (all interfaces), enable auth.keys or auth.oauth — the
+# server logs a loud warning at startup if auth is off on a non-loopback listener.
+listen: 127.0.0.1:7332
+
+
+# rate_limit_store: backend shared by input_rate_limit AND policy rate_limit.
+# Optional — defaults to per-process in_memory buckets. With multiple replicas
+# behind a load balancer, per-process buckets enforce N× the configured limit;
+# point all replicas at one Redis so the deployment enforces a single global
+# limit. Changing `type` requires a restart (not SIGHUP).
+# rate_limit_store:
+#   type: redis
+#   url: redis://:${REDIS_PASSWORD}@redis:6379/0
+#   key_prefix: "mcpgw:rl:"      # default; namespaces keys in a shared Redis
+#   operation_timeout: 50ms       # per-call cap on the request hot path
+#   fail_open: false              # default: Redis down → deny; true opts into availability
+#   tls:
+#     enabled: false
+#     ca_file: /etc/mcpgw/redis-ca.pem
+# shutdown: two-stage graceful drain on SIGTERM/SIGINT. Optional — the defaults
+# below preserve the historical single-stage 30s behavior. Behind a load
+# balancer, set drain_signal_window so the LB observes /readyz=503 and stops
+# routing before in-flight requests are drained (incl. long SSE responses).
+# In Kubernetes, set terminationGracePeriodSeconds >= grace + drain_signal_window
+# + headroom so the kubelet does not SIGKILL the pod mid-drain.
+# shutdown:
+#   grace: 30s                # max wait for in-flight requests. Default 30s.
+#   drain_signal_window: 5s   # /readyz returns 503 this long before draining. Default 0.
+
+# default_upstream catches MCP protocol methods that have no tool name —
+# initialize, tools/list, resources/list, prompts/list, ping. Without it,
+# spec-compliant clients fail at the initialize handshake with 404 no_route.
+# Multi-upstream tools/list aggregation is deferred to a future release.
+default_upstream: filesystem
+
+upstreams:
+  - name: filesystem
+    url: http://mcp-fs:9000
+  - name: git
+    url: http://mcp-git:9001
+
+routes:
+  # Routes share matchers with policy rules: tool_name, tool_prefix,
+  # tool_glob, tool_regex, tool_name_in. Use exactly one matcher per route.
+  - match: { tool_prefix: "fs_" }
+    upstream: filesystem
+  - match: { tool_prefix: "git_" }
+    upstream: git
+
+# tls — uncomment to terminate TLS at the gateway. cert/key are required
+# together; client_ca enables mTLS. Cert/key are re-read on SIGHUP, so renewals
+# do not require a restart.
+# tls:
+#   cert_file: /etc/mcpgw/tls/fullchain.pem
+#   key_file:  /etc/mcpgw/tls/privkey.pem
+#   client_ca: /etc/mcpgw/tls/client-ca.pem  # optional — enables mTLS
+
+# trusted_proxies — optional CIDRs allowed to supply the rate-limit client IP
+# through RFC Forwarded or X-Forwarded-For. Headers from any other TCP peer are
+# ignored. Use the narrow ingress/LB source CIDR and enforce it at the firewall.
+# Changes require a restart.
+# trusted_proxies:
+#   - 10.42.0.0/16
+#
+# input_rate_limit — pre-parse, pre-auth flood protection keyed by the effective
+# client IP (RemoteAddr by default; trusted forwarding chain when configured).
+# Distinct from policy.rules[].action: rate_limit (per-tool, per-principal).
+# input_rate_limit:
+#   enabled: true
+#   requests_per_second: 200
+#   burst: 400
+
+# max_sse_frame_bytes — per-frame data cap for SSE responses streamed from an
+# upstream. Omitted/0 → 1 MiB. Raise it for upstreams that emit large streamed
+# payloads; a frame exceeding the cap truncates the stream (the client receives
+# an `event: error` frame and the audit line records error_kind=sse_truncated).
+# max_sse_frame_bytes: 4194304   # 4 MiB
+
+# auth — when enabled, /mcp requires Bearer-style API-key authentication.
+# Generate keys with:  mcpgw key generate --label=<id> --expires=<duration>
+# auth:
+#   enabled: true
+#   header: Authorization        # default
+#   scheme: Bearer               # default; set to "" to read raw header value
+#   keys:
+#     - id: claude-desktop-prod
+#       hash: "argon2id$v=19$m=65536,t=3,p=2$..."
+#       scopes: ["*"]            # informational; reserved for future enforcement
+#       created_at: 2026-05-01T00:00:00Z
+#       expires_at: 2026-08-01T00:00:00Z
+#   oauth:
+#     enabled: true
+#     issuer: https://idp.example.com
+#     audience: mcpgw-prod
+#     jwks_url: https://idp.example.com/.well-known/jwks.json
+#     required_scopes: ["mcp:read", "mcp:tools"]
+#     jwks_cache_ttl: 5m
+#     leeway: 30s
+#     # public_url overrides the resource URL advertised in the protected-resource
+#     # metadata document. Defaults to "http://" + listen + "/mcp".
+#     # public_url: https://gw.acme.com/mcp
+#     # metadata_path is the HTTP path at which the RFC 9728 protected-resource
+#     # metadata document is served. Defaults to /.well-known/oauth-protected-resource.
+#     # metadata_path: /.well-known/oauth-protected-resource
+#     # cimd — fetch OAuth 2.1 Client ID Metadata Documents when a JWT's
+#     # client_id is an https:// URL. Enriches audit log with oauth_client_name.
+#     # Fetch errors are silent at runtime (non-blocking).
+#     # cimd:
+#     #   enabled: true
+#     #   timeout: 5s
+#     #   max_body_bytes: 65536
+#     #   cache_ttl: 1h
+
+# Identity keying for rate-limits and audit (SEP-2567 session-to-identity re-key).
+# principal_claim selects the JWT claim used as the per-caller principal.
+# Default "sub"; falls back to oauth:client:<client_id>, then to the client IP
+# when no principal is present.
+# groups_claim selects the JWT claim used by policy when.claims group matchers.
+# Default "groups". Common alternatives: "roles" for Keycloak, "groups" for
+# Okta/Azure AD.
+identity:
+  principal_claim: sub
+  groups_claim: groups
+
+# tool_search — when mode is "synthesize", the gateway intercepts tools/list
+# and returns a single virtual mcp_search tool. Agents call mcp_search with a
+# keyword query to discover tools by description rather than receiving 200+
+# definitions up-front. All other MCP methods continue to upstream unchanged.
+# Default mode "passthrough" (or omitting this section entirely) preserves the
+# prior behavior. Mode changes require a restart; index hot-reloads on SIGHUP.
+# tool_search:
+#   enabled: true
+#   mode: synthesize             # passthrough (default) | synthesize
+#   refresh_interval: 60s        # how often to re-fetch tools/list from upstreams
+#   max_results: 20              # hard cap on results returned by mcp_search
+
+# guardrails — named outbound webhook endpoints that policy rules with
+# action: guardrail delegate decisions to. When a guardrail rule matches, the
+# proxy POSTs the full JSON-RPC envelope to the endpoint synchronously and maps
+# its verdict: pass → allow, mask → forward the mutated body, reject → deny.
+# The registry hot-swaps atomically on SIGHUP alongside the policy engine.
+#
+# SECURITY: the webhook receives the FULL JSON-RPC body (tool arguments
+# included). This is the first mcpgw feature that ships request bodies off-box
+# — the audit log is metadata-only. Treat every endpoint as a trusted data
+# recipient: HTTPS everywhere except loopback (enforced at load, like
+# jwks_url), because a MITM on this path could forge "pass" verdicts and
+# silently disable the guardrail.
+#
+# guardrails:
+#   - name: pii-scanner                      # required, unique, [a-z0-9_-]+
+#     url: https://guardrails.internal/check
+#     timeout: 1s                            # default 1s; max 10s. One attempt,
+#                                            # no retries — matched requests pay up
+#                                            # to this while the endpoint is down,
+#                                            # until the breaker below opens.
+#     fail_open: false                       # default: endpoint down → deny
+#                                            # (error_kind=guardrail_unreachable).
+#                                            # true allows + logs/audits error_failopen.
+#     max_body_bytes: 1048576                # default 1 MiB. Envelopes over this
+#                                            # are refused BEFORE the callout (never
+#                                            # truncated) and take the fail posture
+#                                            # (error_kind=guardrail_body_too_large).
+#                                            # 0 removes the cap (16 MiB inbound limit
+#                                            # still applies).
+#     breaker:                               # optional circuit breaker
+#       failure_threshold: 5                 # default 5 consecutive failures to open;
+#                                            # 0 disables the breaker entirely.
+#       open_duration: 5s                    # default 5s; max 5m. While open, calls
+#                                            # skip the endpoint and apply the fail
+#                                            # posture immediately (same decision, no
+#                                            # wait); then one probe tests recovery.
+#     headers:                               # optional static headers
+#       Authorization: "Bearer ${GUARDRAIL_TOKEN}"  # ${ENV_VAR} expanded at load
+#     tls:                                   # optional
+#       enabled: false
+#       ca_file: /etc/mcpgw/guardrail-ca.pem      # private CA bundle
+#       cert_file: /etc/mcpgw/guardrail-client.pem # mTLS client cert
+#       key_file: /etc/mcpgw/guardrail-client.key
+#       # skip_verify: true                  # dev only; logs a loud warning
+#
+# Reference an endpoint from a rule (in policy.rules below):
+#   - id: guard-pii-on-writes
+#     action: guardrail
+#     guardrail: pii-scanner
+#     when: { tool_prefix: "fs_" }           # keep matchers narrow — the call is
+#                                            # synchronous on the request hot path.
+# Note: guardrail rules fire on client_to_server requests and server_to_client
+# buffered JSON responses only — never per SSE frame in v1 (policy lint warns).
+
+policy:
+  # default_action: allow (default) keeps unmatched tool calls allowed.
+  # default_action: deny flips to explicit allowlist mode; unmatched calls
+  # return -32001 with rule_id "default_deny" in the audit log.
+  # Claim-gated allow rules are fail-closed only when paired with
+  # default_action: deny. Example:
+  #
+  # default_action: deny
+  # rules:
+  #   - id: admins-may-write
+  #     action: allow
+  #     when:
+  #       tool_prefix: "fs_"
+  #       method: "tools/call"
+  #       claims:
+  #         groups_in: [admins, platform-ops]
+  default_action: allow
+  rules:
+    - id: deny-shell
+      action: deny
+      when: { tool_name: "shell_exec" }
+    - id: redact-tokens
+      action: redact
+      when: { tool_name: "*" }
+      # Regex applies globally over the raw request body. The jsonpath field
+      # is rejected at startup — adding it now would silently degrade redaction.
+      redact:
+        - regex: '(sk-[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]+)'
+          replacement: "[REDACTED]"
+
+telemetry:
+  customer:
+    enabled: true
+    endpoint: http://datadog-agent:4318
+    service_name: mcpgw
+  operator:
+    enabled: false
+
+audit:
+  path: /var/log/mcpgw/audit.jsonl
+  max_size_mb: 100
+  compress_rotated: true
+  # sinks ship audit lines to durable destinations in addition to the local
+  # file. Each sink type (gcs / s3 / webhook) batches asynchronously and
+  # never blocks the request hot path.
+  # sinks:
+  #   - type: s3
+  #     bucket: acme-mcpgw-audit
+  #     region: us-east-1
+  #     prefix: prod/
+  #     compress: true
+  #     object_lock: true          # requires bucket Object Lock enabled
+  #     retention_days: 2555       # default when object_lock is true
+  #     flush_interval: 60s
+  #     flush_batch_lines: 10000
+  #     flush_batch_bytes: 5000000
+  #   - type: gcs
+  #     bucket: acme-mcpgw-audit
+  #     prefix: prod/
+  #     compress: true
+  #   - type: webhook
+  #     url: https://siem.acme.com/ingest
+  #     method: POST
+  #     headers:
+  #       Authorization: "Bearer ${SIEM_TOKEN}"  # ${ENV_VAR} expanded at load
+  #     flush_interval: 30s
+  #     retry:
+  #       max_attempts: 5
+  #       backoff: exponential
+  #       initial_interval: 1s
+  #       max_interval: 60s
+  #   - type: kafka
+  #     brokers: ["kafka-1:9092", "kafka-2:9092", "kafka-3:9092"]
+  #     topic: mcpgw-audit
+  #     partition_strategy: hash       # round_robin | hash | sticky (default: hash)
+  #     partition_key: session_id      # session_id (default) | auth_key_id | tool_name | method | request_id
+  #     acks: all                      # 0 | 1 | all (default: all)
+  #     compression: zstd              # none | gzip | snappy | lz4 | zstd (default: zstd)
+  #     flush_interval: 5s
+  #     flush_batch_lines: 5000
+  #     flush_batch_bytes: 1000000
+  #     tls:
+  #       enabled: true
+  #       ca_file: /etc/mcpgw/kafka-ca.pem    # optional; default = system roots
+  #       cert_file: /etc/mcpgw/client.pem    # optional; mTLS
+  #       key_file:  /etc/mcpgw/client.key
+  #     sasl:
+  #       mechanism: scram-sha-512            # plain | scram-sha-256 | scram-sha-512
+  #       username_env: KAFKA_USERNAME
+  #       password_env: KAFKA_PASSWORD

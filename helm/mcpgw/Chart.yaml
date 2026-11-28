@@ -1,0 +1,14 @@
+apiVersion: v2
+name: mcpgw
+description: Production-HA Helm chart for the mcpgw MCP gateway — Secret-backed config, fail-closed auth/TLS render guards, multiple replicas with shared (TLS) Redis rate-limit, two-stage drain, pod anti-affinity, optional NetworkPolicy, and a PodDisruptionBudget.
+type: application
+# version is the chart version; appVersion tracks the mcpgw release it targets.
+version: 0.5.0
+appVersion: "0.9.0"
+keywords:
+  - mcp
+  - gateway
+  - proxy
+  - high-availability
+maintainers:
+  - name: mcpgw

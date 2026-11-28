@@ -1,0 +1,19 @@
+# binaries
+/mcpgw
+/dist/
+
+# coverage
+coverage.out
+
+# editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# license / secrets
+license.jwt
+*.pem
+
+# worktrees
+.worktrees/

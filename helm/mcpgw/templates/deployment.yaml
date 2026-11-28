@@ -1,0 +1,126 @@
+{{- include "mcpgw.validate" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mcpgw.fullname" . }}
+  labels:
+    {{- include "mcpgw.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "mcpgw.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- if not .Values.configSecret.existingSecret }}
+        # Roll pods when the rendered config changes.
+        checksum/config: {{ include "mcpgw.config" . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "mcpgw.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "mcpgw.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: mcpgw
+          image: "{{ include "mcpgw.image" . }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--config={{ .Values.configFile.path }}"
+          ports:
+            - name: http
+              containerPort: {{ include "mcpgw.targetPort" . }}
+              protocol: TCP
+          {{- $hasRedisPassword := and (eq .Values.rateLimitStore.type "redis") (or .Values.rateLimitStore.redis.password .Values.rateLimitStore.redis.existingSecret) }}
+          {{- if or $hasRedisPassword .Values.extraEnv }}
+          env:
+            {{- if $hasRedisPassword }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mcpgw.redisSecretName" . }}
+                  key: {{ .Values.rateLimitStore.redis.existingSecretKey }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- $probeScheme := include "mcpgw.probeScheme" . }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              {{- if $probeScheme }}
+              scheme: {{ $probeScheme }}
+              {{- end }}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+              {{- if $probeScheme }}
+              scheme: {{ $probeScheme }}
+              {{- end }}
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            failureThreshold: 2
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: {{ .Values.configFile.path }}
+              subPath: {{ .Values.configSecret.key }}
+              readOnly: true
+            {{- if .Values.auditEmptyDir }}
+            - name: audit
+              mountPath: /var/log/mcpgw
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ include "mcpgw.configSecretName" . }}
+            # 0440: group-readable by the pod's fsGroup, not world-readable.
+            defaultMode: 0440
+        {{- if .Values.auditEmptyDir }}
+        - name: audit
+          emptyDir: {}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

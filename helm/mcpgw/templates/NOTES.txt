@@ -1,0 +1,70 @@
+mcpgw {{ .Chart.AppVersion }} deployed as {{ .Values.replicaCount }} replica(s).
+
+Service:  {{ include "mcpgw.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+Endpoint: POST /mcp   |   Health: /healthz (liveness), /readyz (readiness)
+Image:    {{ include "mcpgw.image" . }}
+Config:   Secret {{ include "mcpgw.configSecretName" . }} (key {{ .Values.configSecret.key }}), mounted at {{ .Values.configFile.path }}
+
+{{- if .Values.security.allowUnauthenticated }}
+
+WARNING: security.allowUnauthenticated=true — the gateway accepts requests
+without authentication. Keep the Service ClusterIP and reach it only through a
+trusted external auth proxy or a private test path. Do not add an Ingress or
+switch the Service to LoadBalancer/NodePort.
+{{- end }}
+
+{{- if .Values.security.allowUnauthenticatedIngress }}
+
+WARNING: security.allowUnauthenticatedIngress=true — an unauthenticated
+gateway may be exposed through your frontend. Only valid behind an external
+auth proxy that authenticates every request before forwarding.
+{{- end }}
+
+{{- if .Values.configSecret.existingSecret }}
+
+Config is operator-managed: Secret {{ .Values.configSecret.existingSecret }}
+(key {{ .Values.configSecret.key }}). The chart does not checksum it and mounts
+it with subPath, so a Secret update does not reach running pods:
+  kubectl -n {{ .Release.Namespace }} rollout restart deployment/{{ include "mcpgw.fullname" . }}
+Verify that Secret enables auth (security.acknowledgeExternalConfig=true asserts
+this) and that any rate_limit_store credentials are present in it.
+{{- end }}
+
+{{- if not .Values.image.digest }}
+{{- if eq (.Values.image.tag | default .Chart.AppVersion) "latest" }}
+
+WARNING: image tag "latest" is mutable. Pin a release tag or set image.digest
+(sha256:...) so a rollout cannot silently change the gateway binary.
+{{- end }}
+{{- end }}
+
+Rate-limit store: {{ .Values.rateLimitStore.type }}
+{{- if eq .Values.rateLimitStore.type "in_memory" }}
+  NOTE: in_memory buckets are per-replica, so {{ .Values.replicaCount }} replicas enforce up to
+  {{ .Values.replicaCount }}x each configured limit. For one global limit, set
+  rateLimitStore.type=redis. See docs/how-to/configure-shared-rate-limit.md.
+{{- else }}
+  Redis: TLS {{ if .Values.rateLimitStore.redis.tls.enabled }}enabled{{ else }}{{ if hasPrefix "rediss://" .Values.rateLimitStore.redis.url }}enabled (rediss://){{ else }}DISABLED (allowInsecure=true){{ end }}{{ end }}; fail_open={{ .Values.rateLimitStore.redis.failOpen }}.
+{{- end }}
+
+Graceful drain: drain_signal_window={{ .Values.shutdown.drainSignalWindow }}, grace={{ .Values.shutdown.grace }},
+terminationGracePeriodSeconds={{ .Values.terminationGracePeriodSeconds }}.
+Ensure terminationGracePeriodSeconds >= grace + drain_signal_window + 30s cleanup + 5s headroom.
+
+Audit log buffers to an emptyDir (ephemeral). Configure config.audit.sinks
+(S3/GCS/Kafka/webhook) for durable, cross-replica retention.
+
+{{- if .Values.networkPolicy.enabled }}
+
+NetworkPolicy {{ include "mcpgw.fullname" . }} restricts ingress to TCP {{ include "mcpgw.targetPort" . }}.
+{{- if .Values.networkPolicy.egress.enabled }} Egress is default-deny: enumerate
+upstreams, OTLP collectors, audit sinks and the API server in networkPolicy.egress.extraRules.
+{{- else }} Egress is unrestricted (networkPolicy.egress.enabled=false).
+{{- end }}
+Confirm your CNI still allows kubelet probes; if not, add the node CIDR to
+networkPolicy.extraIngress.
+{{- else }}
+
+NetworkPolicy is disabled. Cluster network policy or a CNI default-deny is
+required to isolate the gateway; see docs/how-to/run-ha-on-kubernetes.md.
+{{- end }}

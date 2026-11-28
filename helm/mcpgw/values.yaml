@@ -1,0 +1,298 @@
+# Default values for the mcpgw HA chart.
+
+replicaCount: 3
+
+image:
+  repository: mcpgw
+  # tag defaults to the chart's appVersion when empty — never to "latest".
+  tag: oss-local
+  # digest pins the image immutably (sha256:...) and takes precedence over tag.
+  # Prefer this in production so a re-tagged registry cannot change what runs.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+security:
+  # The chart refuses to render without config.auth.enabled unless this is set to
+  # true. The acknowledgement exists for an intentionally private test setup or
+  # a trusted external auth proxy; it does not secure the Service by itself.
+  allowUnauthenticated: false
+  # Exposing an unauthenticated gateway through ingress, Traefik, or a
+  # LoadBalancer/NodePort Service additionally requires this second, explicit
+  # acknowledgement. Only for a trusted external auth proxy that authenticates
+  # every request before forwarding.
+  allowUnauthenticatedIngress: false
+  # When configSecret.existingSecret is set the chart cannot read config.auth.
+  # Set true only after verifying that Secret enables authentication; otherwise
+  # the chart cannot prove a fail-closed auth posture and refuses to render.
+  acknowledgeExternalConfig: false
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+
+# distroless:nonroot runs as uid 65532. Keep the container locked down.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 7332
+  targetPort: 7332
+  annotations: {}
+
+# probes — kubelet HTTP probe settings. When config.tls.cert_file is set,
+# scheme defaults to HTTPS automatically unless probes.scheme is set explicitly.
+probes:
+  scheme: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 256Mi
+
+# Two-stage graceful drain (mcpgw shutdown:). The chart opts into a 5s
+# drain_signal_window (sensible behind an LB) — unlike the binary default of 0.
+shutdown:
+  grace: 30s
+  drainSignalWindow: 5s
+
+# Must cover HTTP grace + signal window + 30s shared runtime/audit/telemetry
+# cleanup + 5s kubelet headroom. Enforced at template render. Default = 30+5+30+5.
+terminationGracePeriodSeconds: 70
+
+# Spread replicas across nodes so a single node loss does not take the gateway
+# down. Preferred (not required) so the chart still schedules on small clusters.
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: mcpgw
+
+nodeSelector: {}
+tolerations: []
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+autoscaling:
+  enabled: false
+  minReplicas: 3
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+ingress:
+  enabled: false
+  # Required when enabled: the Ingress must name its controller, otherwise any
+  # installed IngressClass can claim it.
+  className: ""
+  annotations: {}
+  hosts:
+    - host: mcpgw.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  # At least one entry is required while enabled (unless allowInsecure), because
+  # an Ingress without TLS serves the gateway, and every bearer token, over plain
+  # HTTP. An entry without hosts does not select a certificate for the rules.
+  #   tls:
+  #     - hosts: [mcpgw.example.com]
+  #       secretName: mcpgw-tls
+  tls: []
+  # allowInsecure permits a plain-HTTP Ingress. Use only when TLS terminates in
+  # front of the cluster or the network path is private.
+  allowInsecure: false
+  # allowDefaultCertificate accepts ingress.tls entries without secretName, i.e.
+  # the ingress controller's default certificate.
+  allowDefaultCertificate: false
+
+# Traefik (CRD) frontend — the recommended LB for mcpgw. Use this OR `ingress`,
+# not both. Renders a traefik.io/v1alpha1 IngressRoute pointing at the Service.
+# Readiness (/readyz) gating means Traefik routes via k8s endpoints, so draining
+# pods are removed automatically — no sticky sessions needed
+# (rate-limit state is shared in Redis). Tune Traefik entrypoint timeouts for SSE
+# (see docs/how-to/run-ha-on-kubernetes.md).
+traefik:
+  ingressRoute:
+    enabled: false
+    entryPoints:
+      - websecure
+    host: mcpgw.example.com
+    # matchOverride replaces the default Host(`<host>`) rule when set.
+    matchOverride: ""
+    # middlewares: list of {name, namespace?} references (e.g. rate-limit, IP allowlist).
+    middlewares: []
+    tls:
+      enabled: true
+      # secretName: an existing TLS Secret (cert-manager, your CA) — the
+      # recommended production choice because you can pin the issuer and SANs.
+      secretName: ""
+      # certResolver: an ACME resolver configured in Traefik static config.
+      certResolver: ""
+      # allowDefaultCertificate accepts tls: {} — Traefik's default self-signed
+      # certificate. Clients will not trust it; use only for a smoke test.
+      allowDefaultCertificate: false
+      # allowInsecure permits an HTTP-only route (no TLS block).
+      allowInsecure: false
+
+# configFile — where the config Secret is mounted in the container.
+configFile:
+  path: /etc/mcpgw/mcpgw.yaml
+
+# configSecret — delivery of the mcpgw.yaml body. By default the chart renders
+# config.* into a Secret (never a ConfigMap), so key hashes, IdP settings and
+# upstream credentials are not readable by every pod that can get configmaps.
+# For production, reference a Secret you manage out-of-band instead and keep
+# credentials out of Helm values and release history. While existingSecret is
+# set, config.* is ignored and security.acknowledgeExternalConfig must be true.
+configSecret:
+  existingSecret: ""
+  key: mcpgw.yaml
+
+
+# rateLimitStore — shared backend for input_rate_limit + policy rate_limit.
+# in_memory (default) is per-process → N replicas enforce N× the limit. Set
+# type: redis to enforce one global limit across replicas.
+rateLimitStore:
+  type: in_memory # in_memory | redis
+  redis:
+    # url may reference ${REDIS_PASSWORD}; mcpgw expands it at load, so the
+    # password is injected from the Secret below and never lands in the
+    # rendered config. TLS is on by default: use rediss:// and point caFile at
+    # your private CA when Redis is not signed by a public CA.
+    url: "rediss://:${REDIS_PASSWORD}@redis:6379/0"
+    keyPrefix: "mcpgw:rl:"
+    operationTimeout: 50ms
+    # Secure default: a Redis outage denies requests rather than silently
+    # disabling shared rate limits. Set true only to prioritize availability.
+    failOpen: false
+    # password lands in a Secret exposed as the REDIS_PASSWORD env var. Use
+    # existingSecret to reference a Secret you manage instead.
+    password: ""
+    existingSecret: ""
+    existingSecretKey: password
+    # Accept a plaintext redis:// URL and/or a Redis without AUTH. The chart
+    # fails closed on both unless this is true; only a private, network-layer-
+    # authenticated path justifies it.
+    allowInsecure: false
+    tls:
+      enabled: true
+      caFile: ""
+
+# Audit log buffer. Local file is per-replica and ephemeral (emptyDir); ship to
+# durable sinks (config.audit.sinks) for cross-replica retention.
+auditEmptyDir: true
+
+# extraVolumes / extraVolumeMounts — additional pod volumes, e.g. a private CA
+# bundle for rateLimitStore.redis.tls.caFile. Mount read-only.
+#   extraVolumes:
+#     - name: redis-ca
+#       secret: { secretName: redis-ca }
+#   extraVolumeMounts:
+#     - name: redis-ca
+#       mountPath: /etc/mcpgw/redis-ca.pem
+#       subPath: ca.crt
+#       readOnly: true
+extraVolumes: []
+extraVolumeMounts: []
+extraEnv: []
+extraEnvFrom: []
+
+# networkPolicy — optional, but recommended defense in depth. Disabled by
+# default because a default-deny egress policy breaks upstreams the chart does
+# not know about. When enabled, ingress is limited to the gateway port and the
+# sources in ingress.from; egress stays open unless egress.enabled is set.
+networkPolicy:
+  enabled: false
+  ingress:
+    # Sources allowed to reach the gateway port. Empty → any pod in the
+    # cluster on the gateway port only. Narrow it to your ingress controller,
+    # load balancer, or client namespaces.
+    from: []
+    # - namespaceSelector:
+    #     matchLabels:
+    #       kubernetes.io/metadata.name: traefik
+    # - podSelector:
+    #     matchLabels:
+    #       app.kubernetes.io/name: traefik
+  # extraIngress rules are appended verbatim (e.g. allow a metrics collector).
+  extraIngress: []
+  egress:
+    enabled: false
+    dns:
+      enabled: true
+    redisPort: 6379
+    # redisTo optionally restricts Redis egress destinations (Kubernetes
+    # NetworkPolicyPeer entries). Empty allows TCP redisPort to any destination
+    # when Redis is enabled.
+    redisTo: []
+    # extraRules are appended verbatim; enumerate upstreams, OTLP collectors,
+    # audit sinks and the Kubernetes API here when egress.enabled=true.
+    extraRules: []
+
+# config — the mcpgw.yaml body. The chart injects listen,
+# shutdown, and (when enabled) rate_limit_store from the dedicated values above;
+# everything else (upstreams, routes, policy, telemetry, audit, auth) comes from
+# here. Replace the sample topology below with your real topology. The chart
+# requires config.auth.enabled unless security.allowUnauthenticated is an
+# explicit acknowledgement for a private test or externally-authenticated use.
+config:
+  default_upstream: filesystem
+  upstreams:
+    - name: filesystem
+      url: http://mcp-fs:9000
+  routes:
+    - match:
+        tool_prefix: "fs_"
+      upstream: filesystem
+  # Behind an ingress/LB, list only the CIDRs from which this Service receives
+  # proxy connections. mcpgw will then use Forwarded/X-Forwarded-For for
+  # pre-auth and anonymous rate-limit identity. Leave unset to use RemoteAddr.
+  # trusted_proxies:
+  #   - 10.42.0.0/16
+  # Pre-auth protection: this admits at most two immediate bodies per source;
+  # the API-key verifier also permits at most two concurrent 64 MiB Argon2id
+  # derivations per pod. Tune the rate for your ingress capacity.
+  input_rate_limit:
+    enabled: true
+    requests_per_second: 20
+    burst: 2
+  policy:
+    default_action: deny
+    rules: []
+  telemetry:
+    customer:
+      enabled: false
+    operator:
+      enabled: false
+  audit:
+    path: /var/log/mcpgw/audit.jsonl
+    max_size_mb: 100
+    compress_rotated: true
