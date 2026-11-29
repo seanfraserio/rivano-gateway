@@ -31,11 +31,7 @@ type WebhookConfig struct {
 	FlushBatchLines int
 	FlushBatchBytes int
 
-	TLSEnabled    bool
-	CAFile        string
-	CertFile      string
-	KeyFile       string
-	TLSSkipVerify bool
+	TLS netsec.TLSOptions
 
 	Retry RetryConfig
 }
@@ -106,16 +102,15 @@ func NewWebhookSink(cfg WebhookConfig) (*WebhookSink, error) {
 func buildWebhookClient(cfg WebhookConfig) (*http.Client, error) {
 	warnAmbientProxy(cfg.URL)
 
-	tlsConfigured := cfg.TLSEnabled || cfg.CAFile != "" || cfg.CertFile != "" || cfg.KeyFile != "" || cfg.TLSSkipVerify
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil // intentional: see doc comment above
 
-	if tlsConfigured {
-		if cfg.TLSSkipVerify {
+	if cfg.TLS.Configured() {
+		if cfg.TLS.SkipVerify {
 			slog.Warn("webhook audit sink: TLS certificate verification is DISABLED (skip_verify) — audit records may be sent to an impersonated endpoint; never use in production",
 				"host", endpointHost(cfg.URL))
 		}
-		tlsCfg, err := netsec.ClientTLSConfig(cfg.CAFile, cfg.CertFile, cfg.KeyFile, cfg.TLSSkipVerify)
+		tlsCfg, err := cfg.TLS.ClientConfig()
 		if err != nil {
 			return nil, err
 		}

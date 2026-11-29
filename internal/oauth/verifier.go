@@ -223,16 +223,15 @@ func isBase64URL(s string) bool {
 	return len(s) > 0
 }
 
-func isCompactJWS(raw string) bool {
-	if strings.Count(raw, ".") != 2 {
-		return false
-	}
+// IsCompactJWS reports whether raw has the three-segment base64url structure
+// of a compact JWS serialization (header.payload.signature).
+func IsCompactJWS(raw string) bool {
 	p1, rest, ok := strings.Cut(raw, ".")
 	if !ok {
 		return false
 	}
 	p2, p3, ok := strings.Cut(rest, ".")
-	if !ok {
+	if !ok || strings.Contains(p3, ".") {
 		return false
 	}
 	return isBase64URL(p1) && isBase64URL(p2) && isBase64URL(p3)
@@ -243,7 +242,7 @@ func isCompactJWS(raw string) bool {
 // acceptable `typ`. It runs on the raw compact serialization before signature
 // verification, so a rejected profile costs no keyset work.
 func validateTokenProfile(raw string) error {
-	if !isCompactJWS(raw) {
+	if !IsCompactJWS(raw) {
 		return fmt.Errorf("token must be a compact JWS")
 	}
 	msg, err := jws.Parse([]byte(raw))

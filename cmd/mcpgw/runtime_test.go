@@ -5,6 +5,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -173,5 +176,23 @@ func TestRateLimitStoreIsolation(t *testing.T) {
 	}, "client_to_server", nil)
 	if dec.Action != "allow" || dec.RuleID != "r1" {
 		t.Fatalf("policy rate_limit bucket was polluted by InputLimiter: %+v", dec)
+	}
+}
+
+func TestBuildRateLimitStores_AppliesCAFileWithoutTLSEnabled(t *testing.T) {
+	badCA := filepath.Join(t.TempDir(), "bad.pem")
+	if err := os.WriteFile(badCA, []byte("not-a-cert"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err := buildRateLimitStores(config.RateLimitStoreConfig{
+		Type: "redis",
+		URL:  "rediss://127.0.0.1:6379/0",
+		TLS: config.RateLimitStoreTLS{
+			Enabled: false,
+			CAFile:  badCA,
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "rate_limit_store.tls.ca_file") {
+		t.Fatalf("err=%v, want ca_file error even when tls.enabled is false", err)
 	}
 }

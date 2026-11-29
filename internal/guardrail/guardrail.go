@@ -150,34 +150,33 @@ func newBreaker(cfg config.GuardrailEndpoint) *breaker {
 }
 
 // allow reports whether this call may reach the endpoint, along with the
-// breaker generation and whether this call claimed the half-open probe slot.
-// Every caller that receives allowed=true MUST follow with exactly one record*
-// call passing the returned (gen, isProbe) pair.
-func (b *breaker) allow() (allowed bool, gen uint64, isProbe bool) {
+// breaker generation. Every caller that receives allowed=true MUST follow with
+// exactly one record* call passing the returned gen.
+func (b *breaker) allow() (allowed bool, gen uint64) {
 	if b.threshold <= 0 {
-		return true, 0, false
+		return true, 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.openedAtNs == 0 {
-		return true, b.generation, false
+		return true, b.generation
 	}
 	if b.now().UnixNano()-b.openedAtNs < int64(b.openFor) {
-		return false, 0, false
+		return false, 0
 	}
 	// Half-open: admit one probe. Concurrent callers keep short-circuiting
 	// until it resolves, so a sick endpoint sees one request, not a herd.
 	if b.probing {
-		return false, 0, false
+		return false, 0
 	}
 	b.probing = true
 	b.generation++
-	return true, b.generation, true
+	return true, b.generation
 }
 
 // recordSuccess closes the breaker and clears the failure run. Stale calls
 // from an earlier generation (started before a state transition) are ignored.
-func (b *breaker) recordSuccess(gen uint64, isProbe bool) {
+func (b *breaker) recordSuccess(gen uint64) {
 	if b.threshold <= 0 {
 		return
 	}
@@ -189,9 +188,7 @@ func (b *breaker) recordSuccess(gen uint64, isProbe bool) {
 	recovered := b.openedAtNs != 0
 	b.consecutive = 0
 	b.openedAtNs = 0
-	if isProbe {
-		b.probing = false
-	}
+	b.probing = false
 	// Clear the log throttle with the state: the next trip is a fresh
 	// transition and must always produce a line, however soon it follows.
 	b.loggedOpenNs = 0
@@ -207,7 +204,7 @@ func (b *breaker) recordSuccess(gen uint64, isProbe bool) {
 // recordFailure counts a callout failure, opening the breaker at the threshold
 // and re-opening for a fresh window when a half-open probe fails. Stale calls
 // from an earlier generation are ignored.
-func (b *breaker) recordFailure(gen uint64, isProbe bool, err error) {
+func (b *breaker) recordFailure(gen uint64, err error) {
 	if b.threshold <= 0 {
 		return
 	}
@@ -217,9 +214,7 @@ func (b *breaker) recordFailure(gen uint64, isProbe bool, err error) {
 		b.mu.Unlock()
 		return
 	}
-	if isProbe {
-		b.probing = false
-	}
+	b.probing = false
 	b.consecutive++
 	opened := b.openedAtNs != 0
 	if opened || b.consecutive >= b.threshold {
@@ -246,12 +241,12 @@ func (b *breaker) recordFailure(gen uint64, isProbe bool, err error) {
 // disconnect, shutdown) — that says nothing about endpoint health, and counting
 // it would let a burst of client cancellations trip a healthy guardrail. Only
 // the active half-open probe may release b.probing.
-func (b *breaker) recordAbandoned(gen uint64, isProbe bool) {
+func (b *breaker) recordAbandoned(gen uint64) {
 	if b.threshold <= 0 {
 		return
 	}
 	b.mu.Lock()
-	if isProbe && gen == b.generation {
+	if b.probing && gen == b.generation {
 		b.probing = false
 		b.generation++
 	}
@@ -325,18 +320,18 @@ func (r *Registry) Check(ctx context.Context, name string, req Request) (Verdict
 	if err != nil {
 		return Verdict{}, ep.cfg, fmt.Errorf("guardrail %q: marshal request: %w", name, err)
 	}
-	allowed, gen, isProbe := ep.breaker.allow()
+	allowed, gen := ep.breaker.allow()
 	if !allowed {
 		return Verdict{}, ep.cfg, fmt.Errorf("guardrail %q: %w", name, ErrBreakerOpen)
 	}
 	v, err := ep.call(ctx, name, payload)
 	switch {
 	case err == nil:
-		ep.breaker.recordSuccess(gen, isProbe)
+		ep.breaker.recordSuccess(gen)
 	case ctx.Err() != nil:
-		ep.breaker.recordAbandoned(gen, isProbe)
+		ep.breaker.recordAbandoned(gen)
 	default:
-		ep.breaker.recordFailure(gen, isProbe, err)
+		ep.breaker.recordFailure(gen, err)
 	}
 	return v, ep.cfg, err
 }
@@ -399,7 +394,7 @@ func (ep *endpoint) call(ctx context.Context, name string, payload []byte) (Verd
 // buildClient returns the per-endpoint HTTP client, modeled on the audit
 // webhook sink's buildWebhookClient (internal/audit/sinks/webhook.go:84) with
 // two deliberate differences: no client-level Timeout (each call is bounded
-// by a context deadline) and the TLS knobs come from config.GuardrailTLS.
+// by a context deadline) and the TLS knobs come from config.ClientTLSConfig.
 // When no TLS fields are configured the client uses the stdlib default
 // transport and system cert pool.
 //
@@ -407,16 +402,14 @@ func (ep *endpoint) call(ctx context.Context, name string, payload []byte) (Verd
 // doctor probe — keep the two in sync when the TLS knobs change.
 func buildClient(cfg config.GuardrailEndpoint) (*http.Client, error) {
 	transport := newTransport()
-	t := cfg.TLS
-	tlsConfigured := t.Enabled || t.CAFile != "" || t.CertFile != "" || t.KeyFile != "" || t.SkipVerify
-	if !tlsConfigured {
+	if !cfg.TLS.Configured() {
 		return &http.Client{Transport: transport, CheckRedirect: netsec.RejectRedirect}, nil
 	}
-	if t.SkipVerify {
+	if cfg.TLS.SkipVerify {
 		slog.Warn("guardrail webhook: TLS certificate verification is DISABLED (skip_verify) — verdicts may come from an impersonated endpoint, silently disabling the guardrail; never use in production",
 			"endpoint", cfg.Name, "url", cfg.URL)
 	}
-	tlsCfg, err := netsec.ClientTLSConfig(t.CAFile, t.CertFile, t.KeyFile, t.SkipVerify)
+	tlsCfg, err := cfg.TLS.TLSOptions().ClientConfig()
 	if err != nil {
 		// netsec names the field ("ca_file"); prefix the section so the operator
 		// gets the full YAML path once NewRegistry adds guardrails[name].

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 )
 
 // captureSinkLogs redirects slog into a buffer for the duration of the test.
@@ -56,7 +58,7 @@ func TestNewKafkaSink_doesNotWarnOnSASLWithTLS(t *testing.T) {
 	sink, err := NewKafkaSink(KafkaConfig{
 		Brokers:       []string{"kafka-1:9092"},
 		Topic:         "mcpgw-audit",
-		TLSEnabled:    true,
+		TLS:           netsec.TLSOptions{Enabled: true},
 		SASLMechanism: "scram-sha-512",
 		SASLUsername:  "svc",
 		SASLPassword:  "secret",
@@ -114,14 +116,14 @@ func TestBuildTLSConfig_LoadsClientCertAndCA(t *testing.T) {
 	dir := t.TempDir()
 	certFile, keyFile, caFile := writeTestCertFiles(t, dir)
 
-	cfg, err := buildTLSConfig(KafkaConfig{
-		TLSEnabled: true,
-		CAFile:     caFile,
-		CertFile:   certFile,
-		KeyFile:    keyFile,
-	})
+	cfg, err := (netsec.TLSOptions{
+		Enabled:  true,
+		CAFile:   caFile,
+		CertFile: certFile,
+		KeyFile:  keyFile,
+	}).ClientConfig()
 	if err != nil {
-		t.Fatalf("buildTLSConfig: %v", err)
+		t.Fatalf("ClientConfig: %v", err)
 	}
 	if cfg.RootCAs == nil {
 		t.Fatal("RootCAs=nil, want loaded CA pool")
@@ -136,10 +138,10 @@ func TestBuildTransport_EnablesTLSWhenAnyTLSFieldIsSet(t *testing.T) {
 	certFile, keyFile, caFile := writeTestCertFiles(t, dir)
 
 	cases := map[string]KafkaConfig{
-		"ca_file only":     {CAFile: caFile},
-		"cert+key only":    {CertFile: certFile, KeyFile: keyFile},
-		"skip_verify only": {TLSSkipVerify: true},
-		"tls_enabled":      {TLSEnabled: true},
+		"ca_file only":     {TLS: netsec.TLSOptions{CAFile: caFile}},
+		"cert+key only":    {TLS: netsec.TLSOptions{CertFile: certFile, KeyFile: keyFile}},
+		"skip_verify only": {TLS: netsec.TLSOptions{SkipVerify: true}},
+		"tls_enabled":      {TLS: netsec.TLSOptions{Enabled: true}},
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {

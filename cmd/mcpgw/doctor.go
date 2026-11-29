@@ -455,7 +455,7 @@ func checkAuditSinks(ctx context.Context, sinks []config.AuditSink, add func(str
 func checkWebhookSink(ctx context.Context, label string, s config.AuditSink, add func(string, string, string, time.Duration), t0 time.Time) {
 	u, err := url.Parse(s.URL)
 	if err != nil {
-		add(label, "error", sanitizeURLError(err), time.Since(t0))
+		add(label, "error", netsec.SanitizeURLError(err).Error(), time.Since(t0))
 		return
 	}
 	if u.Host == "" {
@@ -544,12 +544,12 @@ func probeGuardrail(ctx context.Context, ep config.GuardrailEndpoint, add func(s
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep.URL, nil)
 	if err != nil {
-		add(label, "error", fmt.Sprintf("%s: %s", safeURL, sanitizeURLError(err)), time.Since(t0))
+		add(label, "error", fmt.Sprintf("%s: %s", safeURL, netsec.SanitizeURLError(err).Error()), time.Since(t0))
 		return
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		add(label, fail, fmt.Sprintf("%s unreachable: %s (fail_open=%t)", safeURL, sanitizeURLError(err), ep.EffectiveFailOpen()), time.Since(t0))
+		add(label, fail, fmt.Sprintf("%s unreachable: %s (fail_open=%t)", safeURL, netsec.SanitizeURLError(err).Error(), ep.EffectiveFailOpen()), time.Since(t0))
 		return
 	}
 	defer resp.Body.Close() //nolint:errcheck
@@ -571,14 +571,6 @@ func redactEndpointURL(raw string) string {
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String()
-}
-
-func sanitizeURLError(err error) string {
-	var uerr *url.Error
-	if errors.As(err, &uerr) && uerr.Err != nil {
-		return uerr.Err.Error()
-	}
-	return err.Error()
 }
 
 // guardrailProbeTLSInfo describes the TLS posture of a completed probe. A
@@ -609,16 +601,15 @@ func guardrailProbeTLSInfo(ep config.GuardrailEndpoint, resp *http.Response) str
 // one request against a config the operator is still validating, and a breaker
 // would make doctor's answer depend on prior probe history.
 func guardrailProbeClient(ep config.GuardrailEndpoint) (*http.Client, error) {
-	t := ep.TLS
 	timeout := ep.Timeout
 	if timeout <= 0 {
 		timeout = config.DefaultGuardrailTimeout
 	}
 	client := &http.Client{Timeout: timeout, CheckRedirect: netsec.RejectRedirect}
-	if !(t.Enabled || t.CAFile != "" || t.CertFile != "" || t.KeyFile != "" || t.SkipVerify) {
+	if !ep.TLS.Configured() {
 		return client, nil
 	}
-	tlsCfg, err := netsec.ClientTLSConfig(t.CAFile, t.CertFile, t.KeyFile, t.SkipVerify)
+	tlsCfg, err := ep.TLS.TLSOptions().ClientConfig()
 	if err != nil {
 		return nil, fmt.Errorf("tls: %w", err)
 	}

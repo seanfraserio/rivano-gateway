@@ -138,7 +138,7 @@ type GuardrailEndpoint struct {
 	Timeout  time.Duration     `yaml:"timeout,omitempty"`
 	FailOpen *bool             `yaml:"fail_open,omitempty"` // default false
 	Headers  map[string]string `yaml:"headers,omitempty"`
-	TLS      GuardrailTLS      `yaml:"tls,omitempty"`
+	TLS      ClientTLSConfig   `yaml:"tls,omitempty"`
 	Breaker  GuardrailBreaker  `yaml:"breaker,omitempty"`
 	// MaxBodyBytes caps the envelope this endpoint will be sent. Nil applies
 	// DefaultGuardrailMaxBody; an explicit 0 removes the separate cap, leaving
@@ -198,12 +198,32 @@ func (b GuardrailBreaker) EffectiveOpenDuration() time.Duration {
 	return b.OpenDuration
 }
 
-type GuardrailTLS struct {
+// ClientTLSConfig is the shared outbound TLS block for operator-configured
+// egresses (guardrail webhooks, Kafka brokers, audit webhooks). It carries a
+// custom CA bundle, an optional mutual-TLS client key pair, and a dev-only
+// skip-verify escape hatch.
+type ClientTLSConfig struct {
 	Enabled    bool   `yaml:"enabled,omitempty"`
 	CAFile     string `yaml:"ca_file,omitempty"`
 	CertFile   string `yaml:"cert_file,omitempty"`
 	KeyFile    string `yaml:"key_file,omitempty"`
 	SkipVerify bool   `yaml:"skip_verify,omitempty"`
+}
+
+// TLSOptions converts c into the transport-layer netsec.TLSOptions shape.
+func (c ClientTLSConfig) TLSOptions() netsec.TLSOptions {
+	return netsec.TLSOptions{
+		Enabled:    c.Enabled,
+		CAFile:     c.CAFile,
+		CertFile:   c.CertFile,
+		KeyFile:    c.KeyFile,
+		SkipVerify: c.SkipVerify,
+	}
+}
+
+// Configured reports whether any outbound TLS knob is enabled or set.
+func (c ClientTLSConfig) Configured() bool {
+	return c.TLSOptions().Configured()
 }
 
 // EffectiveFailOpen returns the fail posture, defaulting to false so a
@@ -474,21 +494,9 @@ type AuditSink struct {
 	Compress        bool            `yaml:"compress,omitempty"`
 	ObjectLock      bool            `yaml:"object_lock,omitempty"`
 	RetentionDays   int             `yaml:"retention_days,omitempty"`
-	SinkTLS         SinkTLSConfig   `yaml:"tls,omitempty"`
+	SinkTLS         ClientTLSConfig `yaml:"tls,omitempty"`
 	SASL            KafkaSASLConfig `yaml:"sasl,omitempty"`
 	Retry           RetryConfig     `yaml:"retry,omitempty"`
-}
-
-// SinkTLSConfig is the shared TLS block for audit sinks that speak TLS to an
-// operator-configured endpoint (Kafka brokers, HTTPS webhooks). It carries a
-// custom CA bundle, an optional mutual-TLS client key pair, and a dev-only
-// skip-verify escape hatch.
-type SinkTLSConfig struct {
-	Enabled    bool   `yaml:"enabled"`
-	CAFile     string `yaml:"ca_file,omitempty"`
-	CertFile   string `yaml:"cert_file,omitempty"`
-	KeyFile    string `yaml:"key_file,omitempty"`
-	SkipVerify bool   `yaml:"skip_verify,omitempty"`
 }
 
 type KafkaSASLConfig struct {
@@ -942,13 +950,8 @@ func validateRateLimitStore(c RateLimitStoreConfig) error {
 			return fmt.Errorf("rate_limit_store.operation_timeout must not be negative")
 		}
 		if c.TLS.CAFile != "" {
-			body, err := os.ReadFile(c.TLS.CAFile)
-			if err != nil {
-				return fmt.Errorf("rate_limit_store.tls.ca_file: %w", err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(body) {
-				return fmt.Errorf("rate_limit_store.tls.ca_file must contain at least one PEM certificate")
+			if err := validateCAFile(c.TLS.CAFile, "rate_limit_store.tls.ca_file"); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -1329,8 +1332,7 @@ func validateKafkaSink(s *AuditSink) error {
 		// transport: PLAIN ships the password in cleartext and is refused
 		// outright; SCRAM does not reveal the password but still lets an
 		// on-path attacker relay or tamper with the audit stream, so it warns.
-		tlsConfigured := s.SinkTLS.Enabled || s.SinkTLS.CAFile != "" || s.SinkTLS.CertFile != "" || s.SinkTLS.KeyFile != "" || s.SinkTLS.SkipVerify
-		if !tlsConfigured {
+		if !s.SinkTLS.Configured() {
 			if s.SASL.Mechanism == "plain" {
 				return fmt.Errorf("sasl.mechanism plain sends the password in cleartext; set tls.enabled: true (or use scram-sha-256/512)")
 			}
@@ -1350,7 +1352,7 @@ func validateKafkaSink(s *AuditSink) error {
 	return nil
 }
 
-func validateSinkTLS(c SinkTLSConfig) error {
+func validateSinkTLS(c ClientTLSConfig) error {
 	if c.CertFile == "" && c.KeyFile != "" {
 		return fmt.Errorf("tls.cert_file is required when tls.key_file is set")
 	}
@@ -1363,14 +1365,19 @@ func validateSinkTLS(c SinkTLSConfig) error {
 		}
 	}
 	if c.CAFile != "" {
-		body, err := os.ReadFile(c.CAFile)
-		if err != nil {
-			return fmt.Errorf("tls.ca_file: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(body) {
-			return fmt.Errorf("tls.ca_file must contain at least one PEM certificate")
-		}
+		return validateCAFile(c.CAFile, "tls.ca_file")
+	}
+	return nil
+}
+
+func validateCAFile(path, field string) error {
+	body, err := os.ReadFile(path) // #nosec G304 -- CA bundle path is operator-configured.
+	if err != nil {
+		return fmt.Errorf("%s: %w", field, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(body) {
+		return fmt.Errorf("%s must contain at least one PEM certificate", field)
 	}
 	return nil
 }

@@ -353,11 +353,8 @@ func (m compiledMatcher) matchesTool(tool string) bool {
 	if m.prefix != "" && !strings.HasPrefix(tool, m.prefix) {
 		return false
 	}
-	if m.glob != "" {
-		ok, err := matchGlob(m.glob, tool)
-		if err != nil || !ok {
-			return false
-		}
+	if m.glob != "" && !MatchGlob(m.glob, tool) {
+		return false
 	}
 	if m.regex != nil && !m.regex.MatchString(tool) {
 		return false

@@ -15,11 +15,8 @@ func Parse(body []byte) (*Envelope, error) {
 	}
 	// Struct decoding accepts case-insensitive aliases and last-wins duplicate
 	// keys. Reject both before policy can disagree with the forwarded bytes.
-	if err := checkProtocolKeys(body, "jsonrpc", "id", "method", "params", "result", "error"); err != nil {
-		return nil, err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
+	fields, err := protocolObject(body, "jsonrpc", "id", "method", "params", "result", "error")
+	if err != nil {
 		return nil, err
 	}
 	if _, ok := fields["result"]; ok {
@@ -34,11 +31,8 @@ func Parse(body []byte) (*Envelope, error) {
 		}
 	}
 	if params := bytes.TrimSpace(e.Params); len(params) > 0 && params[0] == '{' {
-		if err := checkProtocolKeys(params, "name", "arguments", "_meta", "taskId"); err != nil {
-			return nil, fmt.Errorf("params: %w", err)
-		}
-		var paramFields map[string]json.RawMessage
-		if err := json.Unmarshal(params, &paramFields); err != nil {
+		paramFields, err := protocolObject(params, "name", "arguments", "_meta", "taskId")
+		if err != nil {
 			return nil, fmt.Errorf("params: %w", err)
 		}
 		if metaRaw, ok := paramFields["_meta"]; ok {

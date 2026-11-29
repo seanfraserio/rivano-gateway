@@ -80,3 +80,13 @@ func TestAuditSinkReadinessPreservesRetiredDropsAcrossSwap(t *testing.T) {
 		t.Fatalf("total drops after swap=%d want 10", got)
 	}
 }
+
+// TestReadyz_503DuringDrain verifies a draining gateway reports not-ready even
+// during shutdown, so the LB removes it from rotation.
+func TestReadyz_503DuringDrain(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeReadyz(rec, true, nil, 0)
+	if rec.Code != 503 {
+		t.Errorf("status = %d, want 503 while draining", rec.Code)
+	}
+}

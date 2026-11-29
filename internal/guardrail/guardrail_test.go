@@ -270,7 +270,7 @@ func TestClient_Check_TLSWithCAFile(t *testing.T) {
 		Name:    "g",
 		URL:     srv.URL,
 		Timeout: 2 * time.Second,
-		TLS:     config.GuardrailTLS{Enabled: true, CAFile: writeCAFile(t, srv)},
+		TLS:     config.ClientTLSConfig{Enabled: true, CAFile: writeCAFile(t, srv)},
 	})
 	v, _, err := reg.Check(t.Context(), "g", testRequest("x"))
 	if err != nil {
@@ -295,7 +295,7 @@ func TestNewRegistry_SkipVerifyWarnsAndConnects(t *testing.T) {
 		Name:    "insecure-ep",
 		URL:     srv.URL,
 		Timeout: 2 * time.Second,
-		TLS:     config.GuardrailTLS{Enabled: true, SkipVerify: true},
+		TLS:     config.ClientTLSConfig{Enabled: true, SkipVerify: true},
 	})
 
 	if out := buf.String(); !strings.Contains(out, "skip_verify") || !strings.Contains(out, "insecure-ep") {
@@ -336,7 +336,7 @@ func TestNewRegistry_ErrorNamesEndpoint(t *testing.T) {
 	_, err := NewRegistry([]config.GuardrailEndpoint{{
 		Name: "bad-tls",
 		URL:  "https://scanner.example.com/check",
-		TLS:  config.GuardrailTLS{Enabled: true, CAFile: missing},
+		TLS:  config.ClientTLSConfig{Enabled: true, CAFile: missing},
 	}})
 	if err == nil {
 		t.Fatal("NewRegistry with nonexistent ca_file: want error")
@@ -633,7 +633,7 @@ func TestBuildClient_PoolsIdleConnectionsPerHost(t *testing.T) {
 	}{
 		{name: "plain", cfg: config.GuardrailEndpoint{Name: "g", URL: "http://127.0.0.1:1"}},
 		{name: "tls", cfg: config.GuardrailEndpoint{Name: "g", URL: "https://example.invalid",
-			TLS: config.GuardrailTLS{Enabled: true, CAFile: caFile}}},
+			TLS: config.ClientTLSConfig{Enabled: true, CAFile: caFile}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -843,66 +843,66 @@ func TestBreaker_HalfOpenProbeGenerationRace(t *testing.T) {
 	})
 	b.now = func() time.Time { return now }
 
-	// Admit three concurrent calls while closed (gen=0, isProbe=false).
-	ok1, gen1, probe1 := b.allow()
-	ok2, gen2, probe2 := b.allow()
-	ok3, gen3, probe3 := b.allow()
-	if !ok1 || !ok2 || !ok3 || probe1 || probe2 || probe3 {
-		t.Fatalf("expected closed calls allowed without probe: (%v,%v) (%v,%v) (%v,%v)", ok1, probe1, ok2, probe2, ok3, probe3)
+	// Admit three concurrent calls while closed (gen=0, not probing).
+	ok1, gen1 := b.allow()
+	ok2, gen2 := b.allow()
+	ok3, gen3 := b.allow()
+	if !ok1 || !ok2 || !ok3 || b.probing {
+		t.Fatalf("expected closed calls allowed without probe: ok=(%v,%v,%v) probing=%v", ok1, ok2, ok3, b.probing)
 	}
 
 	// Two failures trip the breaker.
-	b.recordFailure(gen1, probe1, errors.New("fail 1"))
-	b.recordFailure(gen2, probe2, errors.New("fail 2"))
+	b.recordFailure(gen1, errors.New("fail 1"))
+	b.recordFailure(gen2, errors.New("fail 2"))
 
 	// Advance past openFor and admit the single half-open probe.
 	now = now.Add(6 * time.Second)
-	okProbe, genProbe, isProbe := b.allow()
-	if !okProbe || !isProbe {
-		t.Fatalf("expected half-open probe admitted, got ok=%v isProbe=%v", okProbe, isProbe)
+	okProbe, genProbe := b.allow()
+	if !okProbe || !b.probing {
+		t.Fatalf("expected half-open probe admitted, got ok=%v probing=%v", okProbe, b.probing)
 	}
 
 	// Concurrent caller must be blocked while probe is in flight.
-	if ok, _, _ := b.allow(); ok {
+	if ok, _ := b.allow(); ok {
 		t.Fatal("second concurrent half-open probe must be rejected")
 	}
 
 	// Stale pre-transition call (gen3) finishing as abandoned, success, or failure
 	// must NOT clear b.probing or mutate the half-open state.
-	b.recordAbandoned(gen3, probe3)
-	if ok, _, _ := b.allow(); ok {
+	b.recordAbandoned(gen3)
+	if ok, _ := b.allow(); ok {
 		t.Fatal("stale recordAbandoned must not clear active probe slot")
 	}
-	b.recordSuccess(gen3, probe3)
-	if ok, _, _ := b.allow(); ok {
+	b.recordSuccess(gen3)
+	if ok, _ := b.allow(); ok {
 		t.Fatal("stale recordSuccess must not close breaker or clear active probe slot")
 	}
-	b.recordFailure(gen3, probe3, errors.New("stale fail"))
-	if ok, _, _ := b.allow(); ok {
+	b.recordFailure(gen3, errors.New("stale fail"))
+	if ok, _ := b.allow(); ok {
 		t.Fatal("stale recordFailure must not clear active probe slot")
 	}
 
 	// Active probe abandoned releases the probe slot so a fresh probe can run.
-	b.recordAbandoned(genProbe, isProbe)
-	okProbe2, genProbe2, isProbe2 := b.allow()
-	if !okProbe2 || !isProbe2 || genProbe2 == genProbe {
-		t.Fatalf("expected new probe after active probe abandoned: ok=%v isProbe=%v gen=%d (prev=%d)", okProbe2, isProbe2, genProbe2, genProbe)
+	b.recordAbandoned(genProbe)
+	okProbe2, genProbe2 := b.allow()
+	if !okProbe2 || !b.probing || genProbe2 == genProbe {
+		t.Fatalf("expected new probe after active probe abandoned: ok=%v probing=%v gen=%d (prev=%d)", okProbe2, b.probing, genProbe2, genProbe)
 	}
 
 	// Active probe failure re-opens the breaker for another window.
-	b.recordFailure(genProbe2, isProbe2, errors.New("probe failed"))
-	if ok, _, _ := b.allow(); ok {
+	b.recordFailure(genProbe2, errors.New("probe failed"))
+	if ok, _ := b.allow(); ok {
 		t.Fatal("breaker must be open after failed probe")
 	}
 
 	// Advance past openFor, admit probe, and succeed → breaker closes.
 	now = now.Add(6 * time.Second)
-	okProbe3, genProbe3, isProbe3 := b.allow()
-	if !okProbe3 || !isProbe3 {
-		t.Fatalf("expected probe after second open window, got ok=%v isProbe=%v", okProbe3, isProbe3)
+	okProbe3, genProbe3 := b.allow()
+	if !okProbe3 || !b.probing {
+		t.Fatalf("expected probe after second open window, got ok=%v probing=%v", okProbe3, b.probing)
 	}
-	b.recordSuccess(genProbe3, isProbe3)
-	if ok, _, probe := b.allow(); !ok || probe {
-		t.Fatalf("expected closed breaker after probe success, got ok=%v probe=%v", ok, probe)
+	b.recordSuccess(genProbe3)
+	if ok, _ := b.allow(); !ok || b.probing {
+		t.Fatalf("expected closed breaker after probe success, got ok=%v probing=%v", ok, b.probing)
 	}
 }

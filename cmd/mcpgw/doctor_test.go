@@ -441,3 +441,50 @@ func TestProbeGuardrail_RedactsCredentialsAndQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctor_CheckUpstreamsAndOAuthRedactURLs(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	var msgs []string
+	add := func(_, _, msg string, _ time.Duration) { msgs = append(msgs, msg) }
+
+	withCreds := strings.Replace(deadURL, "http://", "http://bob:upsecret@", 1) + "?api-key=upquery"
+	checkUpstreams(context.Background(), []config.Upstream{{Name: "u1", URL: withCreds}}, add)
+
+	jwksCreds := strings.Replace(deadURL, "http://", "http://bob:jwkssecret@", 1) + "/jwks?token=jwksquery"
+	checkOAuth(context.Background(), config.OAuthConfig{
+		Enabled:  true,
+		Issuer:   "https://idp.example",
+		Audience: "mcpgw",
+		JWKSURL:  jwksCreds,
+	}, add)
+
+	joined := strings.Join(msgs, "\n")
+	for _, secret := range []string{"upsecret", "upquery", "jwkssecret", "jwksquery"} {
+		if strings.Contains(joined, secret) {
+			t.Errorf("doctor output leaked %q:\n%s", secret, joined)
+		}
+	}
+}
+
+func TestDoctor_CheckAuditDirUsesUniqueTempFile(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-place a read-only file at the old predictable probe name to ensure
+	// checkAuditDir does not touch it and succeeds using os.CreateTemp.
+	legacy := filepath.Join(dir, ".mcpgw_doctor_probe")
+	if err := os.WriteFile(legacy, []byte("keep"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	var gotStatus string
+	checkAuditDir(config.AuditConfig{Path: filepath.Join(dir, "audit.jsonl")}, func(_, status, _ string, _ time.Duration) {
+		gotStatus = status
+	})
+	if gotStatus != "ok" {
+		t.Fatalf("checkAuditDir status = %q, want ok", gotStatus)
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatalf("pre-existing legacy file should remain untouched: %v", err)
+	}
+}

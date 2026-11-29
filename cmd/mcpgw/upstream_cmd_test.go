@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -104,5 +106,73 @@ func TestPingToolsList_HTTPError(t *testing.T) {
 	defer cancel()
 	if _, _, err := pingToolsList(ctx, srv.URL); err == nil {
 		t.Fatalf("expected error on 500")
+	}
+}
+
+func TestPingToolsList_RejectsRedirectsAndSanitizesErrors(t *testing.T) {
+	hitTarget := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitTarget = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/mcp", http.StatusFound)
+	}))
+	t.Cleanup(redirector.Close)
+
+	if _, _, err := pingToolsList(context.Background(), redirector.URL); err == nil {
+		t.Fatal("expected error when upstream redirects")
+	}
+	if hitTarget {
+		t.Fatal("pingToolsList followed HTTP redirect")
+	}
+
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	withCreds := strings.Replace(deadURL, "http://", "http://alice:supersecretpw@", 1) + "?api-key=tokensecret"
+	_, _, err := pingToolsList(context.Background(), withCreds)
+	if err == nil {
+		t.Fatal("expected error from dead upstream")
+	}
+	for _, secret := range []string{"supersecretpw", "tokensecret"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("secret %q leaked in pingToolsList error: %q", secret, err.Error())
+		}
+	}
+}
+
+func TestUpstreamList_RedactsURLCredentials(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "mcpgw.yaml")
+	body := `listen: 127.0.0.1:7332
+upstreams:
+  - name: u1
+    url: http://alice:supersecretpw@127.0.0.1:9999?token=tokensecret
+default_upstream: u1
+policy: { default_action: deny, rules: [] }
+telemetry: { customer: { enabled: false }, operator: { enabled: false } }
+audit: { path: ` + filepath.Join(dir, "audit.jsonl") + ` }
+`
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"upstream", "list", "--config=" + cfgPath},
+		{"upstream", "list", "--config=" + cfgPath, "--json"},
+	} {
+		out := captureStdout(t, func() {
+			if code := rootCommand().dispatch(args); code != exitOK {
+				t.Fatalf("dispatch %v = %d, want exitOK", args, code)
+			}
+		})
+		for _, secret := range []string{"supersecretpw", "tokensecret"} {
+			if strings.Contains(out, secret) {
+				t.Errorf("upstream list (%v) leaked %q in output:\n%s", args, secret, out)
+			}
+		}
 	}
 }
