@@ -29,7 +29,8 @@ func maskedRequestKeepsOperation(orig *mcp.Envelope, masked []byte) bool {
 	}
 	return m.Method == orig.Method &&
 		m.ToolName() == orig.ToolName() &&
-		sameJSONRPCID(m.ID, orig.ID)
+		sameJSONRPCID(m.ID, orig.ID) &&
+		mcp.ParamsTaskID(m.Params) == mcp.ParamsTaskID(orig.Params)
 }
 
 // maskedResponseKeepsIdentity reports whether a guardrail's masked

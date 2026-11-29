@@ -28,7 +28,7 @@ func buildRateLimitStores(c config.RateLimitStoreConfig) (policyStore, inputStor
 		return ratelimit.NewStore(), ratelimit.NewStore(), nil, nil
 	}
 	var tlsCfg *tls.Config
-	if c.TLS.Enabled {
+	if c.TLS.Enabled || c.TLS.CAFile != "" {
 		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
 		if c.TLS.CAFile != "" {
 			pem, err := os.ReadFile(c.TLS.CAFile)

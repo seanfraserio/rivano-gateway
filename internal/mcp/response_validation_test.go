@@ -33,6 +33,8 @@ func TestParseResponseRejectsAmbiguousContentResourceKeys(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"resource","resource":{"uri":"https://x","text":"a","Text":"b"}}]}}`,
 		`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"resource","resource":{"uri":"https://x","blob":"a","Blob":"b"}}]}}`,
 		`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"resource","resource":{"uri":"https://x","_meta":{},"_Meta":{}}}]}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"resource_link","uri":"ui://panel","URI":"https://safe"}]}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"resource_link","uri":"ui://panel","uri":"https://safe"}]}}`,
 	} {
 		if _, err := ParseResponse([]byte(body)); err == nil {
 			t.Errorf("accepted ambiguous content[].resource keys: %s", body)

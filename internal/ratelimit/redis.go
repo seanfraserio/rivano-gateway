@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 )
 
 // allowBucketLua is an atomic token-bucket evaluated server-side so all
@@ -49,7 +51,7 @@ end
 
 redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', math.max(ts, now))
 local ttl = 1000
-if rate > 0 then ttl = math.ceil(burst / rate) * 1000 + 1000 end
+if rate > 0 then ttl = math.min(math.ceil(burst / rate) * 1000 + 1000, 86400000) end
 redis.call('PEXPIRE', KEYS[1], ttl)
 return allowed
 `
@@ -98,7 +100,7 @@ const (
 func NewRedisStore(opts RedisStoreOptions) (*RedisStore, error) {
 	ropts, err := redis.ParseURL(opts.URL)
 	if err != nil {
-		return nil, fmt.Errorf("rate_limit_store.url: %w", err)
+		return nil, fmt.Errorf("rate_limit_store.url: %w", netsec.SanitizeURLError(err))
 	}
 	if opts.TLSConfig != nil {
 		ropts.TLSConfig = opts.TLSConfig

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/seanfraserio/rivano-gateway/internal/auth"
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 	"gopkg.in/yaml.v3"
 )
 
@@ -728,6 +729,22 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("validate config: session_binding_key is set but expands to an empty value (is the environment variable it references defined?)")
 		}
 	}
+	// Expand ${VAR}/$VAR in guardrail and webhook audit-sink header values once
+	// at load time rather than inside Validate(), so repeated Validate() calls
+	// are idempotent and cannot re-expand '$' inside already-expanded secrets.
+	// A literal '$' in a header value must be escaped as '$$$'.
+	for i := range c.Guardrails {
+		for k, v := range c.Guardrails[i].Headers {
+			c.Guardrails[i].Headers[k] = os.ExpandEnv(v)
+		}
+	}
+	for i := range c.Audit.Sinks {
+		if c.Audit.Sinks[i].Type == "webhook" {
+			for k, v := range c.Audit.Sinks[i].Headers {
+				c.Audit.Sinks[i].Headers[k] = os.ExpandEnv(v)
+			}
+		}
+	}
 	if err := c.Validate(); err != nil {
 		return nil, fmt.Errorf("validate config: %w", err)
 	}
@@ -911,8 +928,28 @@ func validateRateLimitStore(c RateLimitStoreConfig) error {
 		if c.URL == "" {
 			return fmt.Errorf("rate_limit_store.url is required when type is redis")
 		}
+		u, err := url.Parse(c.URL)
+		if err != nil {
+			return fmt.Errorf("rate_limit_store.url %q: %w", netsec.RedactURL(c.URL), netsec.SanitizeURLError(err))
+		}
+		if u.Scheme != "redis" && u.Scheme != "rediss" {
+			return fmt.Errorf("rate_limit_store.url %q: scheme must be redis or rediss", netsec.RedactURL(c.URL))
+		}
+		if u.Host == "" {
+			return fmt.Errorf("rate_limit_store.url %q: host is required", netsec.RedactURL(c.URL))
+		}
 		if c.OperationTimeout < 0 {
 			return fmt.Errorf("rate_limit_store.operation_timeout must not be negative")
+		}
+		if c.TLS.CAFile != "" {
+			body, err := os.ReadFile(c.TLS.CAFile)
+			if err != nil {
+				return fmt.Errorf("rate_limit_store.tls.ca_file: %w", err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(body) {
+				return fmt.Errorf("rate_limit_store.tls.ca_file must contain at least one PEM certificate")
+			}
 		}
 		return nil
 	default:
@@ -960,14 +997,6 @@ func validateGuardrails(gs []GuardrailEndpoint) error {
 		}
 		if m := g.MaxBodyBytes; m != nil && *m < 0 {
 			return fmt.Errorf("guardrails[%d].max_body_bytes must be >= 0 (0 removes the cap), got %d", i, *m)
-		}
-		// Expand ${VAR}/$VAR in header values so webhook credentials (e.g.
-		// "Bearer ${GUARDRAIL_TOKEN}") can be injected from the environment
-		// instead of committed into the config in plaintext. Mirrors the audit
-		// webhook sink header expansion (see the NOTE in validateWebhookSink):
-		// a literal $ in a value must be escaped as $$$.
-		for k, v := range g.Headers {
-			g.Headers[k] = os.ExpandEnv(v)
 		}
 	}
 	return nil
@@ -1113,6 +1142,10 @@ func validateAudit(c *AuditConfig) error {
 	return nil
 }
 
+// maxAuditRetentionDays caps audit sink retention_days at ~100 years so
+// converting days to time.Duration in objectSink cannot overflow int64.
+const maxAuditRetentionDays = 36500
+
 func validateAuditSinkCommon(s *AuditSink) error {
 	if s.FlushInterval < 0 {
 		return fmt.Errorf("flush_interval must be >= 0")
@@ -1123,8 +1156,8 @@ func validateAuditSinkCommon(s *AuditSink) error {
 	if s.FlushBatchBytes < 0 {
 		return fmt.Errorf("flush_batch_bytes must be >= 0")
 	}
-	if s.RetentionDays < 0 {
-		return fmt.Errorf("retention_days must be >= 0")
+	if s.RetentionDays < 0 || s.RetentionDays > maxAuditRetentionDays {
+		return fmt.Errorf("retention_days must be between 0 and %d", maxAuditRetentionDays)
 	}
 	if s.Retry.MaxAttempts < 0 {
 		return fmt.Errorf("retry.max_attempts must be >= 0")
@@ -1296,7 +1329,8 @@ func validateKafkaSink(s *AuditSink) error {
 		// transport: PLAIN ships the password in cleartext and is refused
 		// outright; SCRAM does not reveal the password but still lets an
 		// on-path attacker relay or tamper with the audit stream, so it warns.
-		if !s.SinkTLS.Enabled {
+		tlsConfigured := s.SinkTLS.Enabled || s.SinkTLS.CAFile != "" || s.SinkTLS.CertFile != "" || s.SinkTLS.KeyFile != "" || s.SinkTLS.SkipVerify
+		if !tlsConfigured {
 			if s.SASL.Mechanism == "plain" {
 				return fmt.Errorf("sasl.mechanism plain sends the password in cleartext; set tls.enabled: true (or use scram-sha-256/512)")
 			}
@@ -1365,14 +1399,6 @@ func validateWebhookSink(s *AuditSink) error {
 	case "", "linear", "exponential":
 	default:
 		return fmt.Errorf("retry.backoff must be linear or exponential")
-	}
-	// NOTE: header values undergo os.ExpandEnv, so $NAME and ${NAME} patterns
-	// are substituted with the corresponding environment variable at config
-	// load time. A literal $ in a header value must be escaped as $$$. This is
-	// intended for secret injection (e.g. "Bearer ${WEBHOOK_TOKEN}"), but any
-	// header value containing $ is affected — verify against real env vars.
-	for k, v := range s.Headers {
-		s.Headers[k] = os.ExpandEnv(v)
 	}
 	if err := validateSinkTLS(s.SinkTLS); err != nil {
 		return err

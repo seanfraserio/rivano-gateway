@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -227,5 +228,97 @@ func TestKafkaSASL_RequiresEnvNames(t *testing.T) {
 func TestKafkaSASL_WithoutMechanismNeedsNoCredentials(t *testing.T) {
 	if _, err := loadKafkaSink(t, ""); err != nil {
 		t.Fatalf("a Kafka sink without SASL should load: %v", err)
+	}
+}
+
+func TestKafkaSASL_PlainWithCAFileOnlyIsAccepted(t *testing.T) {
+	caPath := writeTestCAPEM(t)
+	if _, err := loadKafkaSink(t, `      tls:
+        ca_file: `+caPath+`
+      sasl:
+        mechanism: plain
+        username_env: KAFKA_USER
+        password_env: KAFKA_PASS
+`); err != nil {
+		t.Fatalf("plain SASL with tls.ca_file (implicitly enabling TLS) should load: %v", err)
+	}
+}
+
+func TestAuditSink_RetentionDaysCapped(t *testing.T) {
+	writeAndLoad := func(retention int) error {
+		body := `listen: 127.0.0.1:7332
+upstreams: [{ name: fs, url: http://fs:9000 }]
+routes: [{ match: { tool_prefix: fs_ }, upstream: fs }]
+default_upstream: fs
+policy: { rules: [] }
+telemetry: { customer: { enabled: false }, operator: { enabled: false } }
+audit:
+  path: /tmp/audit.jsonl
+  sinks:
+    - type: s3
+      bucket: b
+      region: us-east-1
+      retention_days: ` + strconv.Itoa(retention) + "\n"
+		p := filepath.Join(t.TempDir(), "c.yaml")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(p)
+		return err
+	}
+	if err := writeAndLoad(36501); err == nil || !strings.Contains(err.Error(), "retention_days") {
+		t.Fatalf("err=%v, want retention_days upper-bound error", err)
+	}
+	if err := writeAndLoad(36500); err != nil {
+		t.Fatalf("retention_days=36500 should be accepted: %v", err)
+	}
+}
+
+func TestValidate_IdempotentAfterHeaderEnvExpansion(t *testing.T) {
+	// A secret containing "$OTHER" must not be re-expanded on subsequent Validate() calls.
+	t.Setenv("MCPGW_TEST_SECRET", "tok-$MCPGW_TEST_OTHER-end")
+	t.Setenv("MCPGW_TEST_OTHER", "SHOULD_NOT_EXPAND")
+	body := `listen: 127.0.0.1:7332
+upstreams: [{ name: fs, url: http://fs:9000 }]
+routes: [{ match: { tool_prefix: fs_ }, upstream: fs }]
+default_upstream: fs
+policy: { rules: [] }
+telemetry: { customer: { enabled: false }, operator: { enabled: false } }
+guardrails:
+  - name: g1
+    url: https://guard.example/check
+    headers:
+      Authorization: "Bearer ${MCPGW_TEST_SECRET}"
+audit:
+  path: /tmp/audit.jsonl
+  sinks:
+    - type: webhook
+      url: https://hooks.example/ingest
+      headers:
+        Authorization: "Bearer ${MCPGW_TEST_SECRET}"
+`
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := "Bearer tok-$MCPGW_TEST_OTHER-end"
+	if got := c.Guardrails[0].Headers["Authorization"]; got != want {
+		t.Fatalf("guardrail header after Load = %q, want %q", got, want)
+	}
+	if got := c.Audit.Sinks[0].Headers["Authorization"]; got != want {
+		t.Fatalf("webhook header after Load = %q, want %q", got, want)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("second Validate(): %v", err)
+	}
+	if got := c.Guardrails[0].Headers["Authorization"]; got != want {
+		t.Fatalf("guardrail header mutated by Validate() = %q, want %q", got, want)
+	}
+	if got := c.Audit.Sinks[0].Headers["Authorization"]; got != want {
+		t.Fatalf("webhook header mutated by Validate() = %q, want %q", got, want)
 	}
 }

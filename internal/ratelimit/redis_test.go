@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -248,5 +249,30 @@ func TestRedisStore_BackwardClockSkewDoesNotRefill(t *testing.T) {
 	// Replica 1 runs again at T (0 real elapsed time); must still be denied.
 	if s1.Allow("skew", 10, 1) {
 		t.Fatal("replica 1 follow-up at same timestamp T: want denied (backward clock skew must not refill)")
+	}
+}
+
+func TestNewRedisStore_SanitizesParseURLError(t *testing.T) {
+	const secret = "super-secret-redis-pass"
+	_, err := NewRedisStore(RedisStoreOptions{
+		URL: "redis://default:" + secret + "@redis.example.com:badport/0",
+	})
+	if err == nil {
+		t.Fatal("expected ParseURL error for invalid port")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error leaked Redis password: %v", err)
+	}
+}
+
+func TestRedisStore_ClampsTTLForTinyRate(t *testing.T) {
+	s, mr, _ := newTestRedisStore(t, false)
+	// Tiny rate would overflow burst/rate to huge/inf without clamping.
+	if !s.Allow("tiny-rate", 1e-320, 10) {
+		t.Fatal("Allow with tiny rate failed (fail_open=false); PEXPIRE likely errored")
+	}
+	ttl := mr.TTL("test:tiny-rate")
+	if ttl <= 0 || ttl > 24*time.Hour {
+		t.Fatalf("TTL=%v, want (0, 24h]", ttl)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/seanfraserio/rivano-gateway/internal/config"
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 )
 
 // upstreamGroup is `mcpgw upstream list|ping`. ping is the operational tool —
@@ -57,7 +58,7 @@ func runUpstreamList(args []string) int {
 		for _, u := range cfg.Upstreams {
 			entries = append(entries, upstreamEntry{
 				Name:    u.Name,
-				URL:     u.URL,
+				URL:     netsec.RedactURL(u.URL),
 				Default: u.Name == cfg.DefaultUpstream,
 			})
 		}
@@ -75,7 +76,7 @@ func runUpstreamList(args []string) int {
 		if u.Name == cfg.DefaultUpstream {
 			def = "yes"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", u.Name, u.URL, def)
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", u.Name, netsec.RedactURL(u.URL), def)
 	}
 	if err := tw.Flush(); err != nil {
 		return reportErr("upstream list", err)
@@ -112,19 +113,21 @@ func runUpstreamPing(args []string) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
+	safeURL := netsec.RedactURL(url)
 	tools, latency, err := pingToolsList(ctx, url)
 	if err != nil {
+		safeErr := netsec.SanitizeURLError(err).Error()
 		if *asJSON {
-			emitJSON(map[string]any{"name": *name, "url": url, "ok": false, "error": err.Error()})
+			emitJSON(map[string]any{"name": *name, "url": safeURL, "ok": false, "error": safeErr})
 			return exitGeneric
 		}
-		fmt.Fprintf(os.Stderr, "mcpgw upstream ping: %s: %s\n", url, err.Error())
+		fmt.Fprintf(os.Stderr, "mcpgw upstream ping: %s: %s\n", safeURL, safeErr)
 		return exitGeneric
 	}
 	if *asJSON {
 		emitJSON(map[string]any{
 			"name":         *name,
-			"url":          url,
+			"url":          safeURL,
 			"ok":           true,
 			"tools_count":  len(tools),
 			"latency_ms":   latency.Milliseconds(),
@@ -132,7 +135,7 @@ func runUpstreamPing(args []string) int {
 		})
 		return exitOK
 	}
-	fmt.Printf("ok: %s (%s) — %d tools in %s\n", *name, url, len(tools), latency)
+	fmt.Printf("ok: %s (%s) — %d tools in %s\n", *name, safeURL, len(tools), latency)
 	if len(tools) > 0 {
 		fmt.Println("first tools:")
 		for _, t := range firstN(tools, 5) {
@@ -150,15 +153,15 @@ func pingToolsList(ctx context.Context, baseURL string) ([]string, time.Duration
 	body := []byte(`{"jsonrpc":"2.0","id":"ping","method":"tools/list"}`)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, netsec.SanitizeURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	start := time.Now()
-	hc := &http.Client{Timeout: 0} // ctx governs
+	hc := &http.Client{Timeout: 0, CheckRedirect: netsec.RejectRedirect} // ctx governs
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, netsec.SanitizeURLError(err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 	latency := time.Since(start)

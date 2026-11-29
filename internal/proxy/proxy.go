@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -342,19 +341,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	principal := rateLimitSubkey(h.principalKey(ai, r), env)
+
 	// Anti-smuggling: the 2026-07-28 routing headers (Mcp-Method, Mcp-Name)
 	// let intermediaries route without reading the body. If a client sends
 	// them, they MUST agree with the parsed body — otherwise a header-routing
 	// hop and a body-parsing hop (like this gateway) would govern different
-	// requests. Disagreement is rejected, never reconciled. Mcp-Name is only
-	// cross-checked on tools/call: on prompts/resources methods it names an
-	// entity mcpgw does not model, so it is forwarded verbatim instead.
+	// requests. Disagreement or duplicate headers are rejected, never
+	// reconciled. Mcp-Name is only cross-checked on tools/call: on
+	// prompts/resources methods it names an entity mcpgw does not model, so it
+	// is forwarded verbatim instead.
+	if len(r.Header.Values("Mcp-Method")) > 1 || len(r.Header.Values("Mcp-Name")) > 1 || len(r.Header.Values("MCP-Protocol-Version")) > 1 {
+		h.rejectHeaderMismatch(w, start, env, principal, ai)
+		return
+	}
 	if hm := r.Header.Get("Mcp-Method"); hm != "" && hm != env.Method {
-		h.rejectHeaderMismatch(w, start, env)
+		h.rejectHeaderMismatch(w, start, env, principal, ai)
 		return
 	}
 	if hn := r.Header.Get("Mcp-Name"); hn != "" && env.Method == "tools/call" && mcp.DecodeHeaderValue(hn) != env.ToolName() {
-		h.rejectHeaderMismatch(w, start, env)
+		h.rejectHeaderMismatch(w, start, env, principal, ai)
 		return
 	}
 
@@ -362,9 +368,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if dialect.Version != "" && h.allowedProtocolVersions != nil && !h.allowedProtocolVersions[dialect.Version] {
 		writeJSONRPCError(w, 400, `{"jsonrpc":"2.0","error":{"code":-32022,"message":"unsupported_protocol_version"}}`)
 		h.audit.Write(audit.Entry{
+			Principal:       principal,
 			Method:          env.Method,
 			ToolName:        env.ToolName(),
 			ProtocolVersion: dialect.Version,
+			AuthKeyID:       ai.keyID,
+			AuthResult:      ai.result,
+			OAuthClientID:   ai.oauthClientID,
+			OAuthClientName: ai.oauthClientName,
+			Scopes:          ai.scopes,
 			Action:          "reject",
 			ErrorKind:       "unsupported_protocol_version",
 			LatencyMS:       time.Since(start).Milliseconds(),
@@ -381,7 +393,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sessionToken := r.Header.Get(sessionHeader)
 	bindPrincipal := sessionBindingPrincipal(ai)
 	bindKey := h.sessionBindingKey(runtime)
-	principal := rateLimitSubkey(h.principalKey(ai, r), env)
 
 	// SEP-414: a client may propagate W3C trace context via _meta. Only an
 	// operator opt-in lets it parent the gateway span — otherwise any client
@@ -510,6 +521,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			body = gout.newBody
 			bodyMutated = true
 			auditAction = "redact"
+		}
+	}
+	if bodyMutated {
+		if reparsed, err := mcp.Parse(body); err == nil {
+			env = reparsed
 		}
 	}
 
@@ -647,7 +663,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			finish(auditAction, auditRuleID, "upstream_invalid")
 			return
 		}
-		req.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+		req.Header.Set("Content-Type", "application/json")
 		// Streamable HTTP servers answer 406 to a POST without an Accept header
 		// that admits both JSON and SSE. The gateway handles either reply, so
 		// forward the client's ranges and append whichever of the pair they
@@ -1276,14 +1292,20 @@ type authInfo struct {
 // envelope was parsed (rate limit, oversize/unreadable body, parse error).
 // Method/tool/session are absent — action=reject plus error_kind say why.
 // rejectHeaderMismatch writes the -32020 HeaderMismatch error and audits it.
-func (h *Handler) rejectHeaderMismatch(w http.ResponseWriter, start time.Time, env *mcp.Envelope) {
+func (h *Handler) rejectHeaderMismatch(w http.ResponseWriter, start time.Time, env *mcp.Envelope, principal string, ai authInfo) {
 	writeJSONRPCError(w, 400, `{"jsonrpc":"2.0","error":{"code":-32020,"message":"header_mismatch"}}`)
 	h.audit.Write(audit.Entry{
-		Method:    env.Method,
-		ToolName:  env.ToolName(),
-		Action:    "reject",
-		ErrorKind: "header_mismatch",
-		LatencyMS: time.Since(start).Milliseconds(),
+		Principal:       principal,
+		Method:          env.Method,
+		ToolName:        env.ToolName(),
+		AuthKeyID:       ai.keyID,
+		AuthResult:      ai.result,
+		OAuthClientID:   ai.oauthClientID,
+		OAuthClientName: ai.oauthClientName,
+		Scopes:          ai.scopes,
+		Action:          "reject",
+		ErrorKind:       "header_mismatch",
+		LatencyMS:       time.Since(start).Milliseconds(),
 	})
 }
 
@@ -1620,8 +1642,7 @@ func (m routeMatcher) matches(tool string) bool {
 		return false
 	}
 	if m.glob != "" {
-		ok, _ := path.Match(m.glob, tool)
-		if !ok {
+		if !policy.MatchGlob(m.glob, tool) {
 			return false
 		}
 	}

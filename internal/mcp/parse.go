@@ -37,6 +37,22 @@ func Parse(body []byte) (*Envelope, error) {
 		if err := checkProtocolKeys(params, "name", "arguments", "_meta", "taskId"); err != nil {
 			return nil, fmt.Errorf("params: %w", err)
 		}
+		var paramFields map[string]json.RawMessage
+		if err := json.Unmarshal(params, &paramFields); err != nil {
+			return nil, fmt.Errorf("params: %w", err)
+		}
+		if metaRaw, ok := paramFields["_meta"]; ok {
+			if meta := bytes.TrimSpace(metaRaw); len(meta) > 0 && meta[0] == '{' {
+				if err := checkProtocolKeys(meta,
+					"io.modelcontextprotocol/protocolVersion",
+					"io.modelcontextprotocol/subscriptionId",
+					"traceparent",
+					"tracestate",
+				); err != nil {
+					return nil, fmt.Errorf("params._meta: %w", err)
+				}
+			}
+		}
 	}
 	if e.JSONRPC != "2.0" {
 		return nil, errors.New("jsonrpc version != 2.0")
@@ -96,8 +112,8 @@ func validateToolsCallParams(params json.RawMessage) error {
 		return errors.New("tools/call params.name must be non-empty string")
 	}
 	if argumentsRaw, ok := raw["arguments"]; ok {
-		var arguments map[string]any
-		if err := json.Unmarshal(argumentsRaw, &arguments); err != nil || arguments == nil {
+		trimmed := bytes.TrimSpace(argumentsRaw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return errors.New("tools/call params.arguments must be object")
 		}
 	}

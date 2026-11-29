@@ -419,16 +419,21 @@ func runServer(args []string) int {
 	// and waits drain_signal_window for the LB to stop routing; stage 2 drains
 	// in-flight requests (incl. long SSE) for up to shutdown.grace. Both default
 	// to the historical single-stage 30s behavior (window 0, grace 30s).
+	var listenFailed atomic.Bool
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
+		drainWindow := cfg.Shutdown.DrainSignalWindow
+		if listenFailed.Load() {
+			drainWindow = 0
+		}
 		slog.Info("shutdown: draining",
-			"drain_signal_window", cfg.Shutdown.DrainSignalWindow,
+			"drain_signal_window", drainWindow,
 			"grace", cfg.Shutdown.Grace)
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Shutdown.DrainSignalWindow+cfg.Shutdown.Grace+auditCleanupBudget)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), drainWindow+cfg.Shutdown.Grace+auditCleanupBudget)
 		defer cancel()
-		err := shutdownLifecycle(shutdownCtx, srv, &draining, cfg.Shutdown.DrainSignalWindow, cfg.Shutdown.Grace, reloadDone, func(cleanupCtx context.Context) {
+		err := shutdownLifecycle(shutdownCtx, srv, &draining, drainWindow, cfg.Shutdown.Grace, reloadDone, func(cleanupCtx context.Context) {
 			stopRuntime()
 			h.Close()
 			if current, ok := auditLog.SetSink(nil).(*auditsinks.Manager); ok && current != nil {
@@ -451,6 +456,9 @@ func runServer(args []string) int {
 	slog.Info("mcpgw listening", "addr", live.Listen, "tls", live.TLS.Enabled())
 	if err := serveListener(srv, live.TLS.Enabled()); err != nil && err != http.ErrServerClosed {
 		slog.Error("listen", "err", err)
+		listenFailed.Store(true)
+		stop()
+		<-shutdownDone
 		return exitInternal
 	}
 	// ListenAndServe returns when Shutdown starts, before requests finish.

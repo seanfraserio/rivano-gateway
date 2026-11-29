@@ -1,11 +1,44 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func writeTestCAPEM(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test-ca"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IsCA:         true,
+		KeyUsage:     x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
 
 const rlsBase = `
 listen: 0.0.0.0:7332
@@ -38,6 +71,7 @@ func TestRateLimitStore_DefaultsInMemory(t *testing.T) {
 }
 
 func TestRateLimitStore_ParsesRedis(t *testing.T) {
+	caPath := writeTestCAPEM(t)
 	c, err := loadRLSConfig(t, `rate_limit_store:
   type: redis
   url: redis://localhost:6379/0
@@ -46,7 +80,7 @@ func TestRateLimitStore_ParsesRedis(t *testing.T) {
   fail_open: false
   tls:
     enabled: true
-    ca_file: /etc/mcpgw/redis-ca.pem
+    ca_file: `+caPath+`
 `)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -116,6 +150,67 @@ func TestRateLimitStore_RedisRequiresURL(t *testing.T) {
 	if err == nil {
 		t.Fatal("want error: redis store requires url")
 	}
+}
+
+func TestRateLimitStore_ValidatesRedisURLAndRedactsCredentials(t *testing.T) {
+	cases := []struct {
+		name      string
+		url       string
+		wantSub   string
+		forbidSub string
+	}{
+		{
+			name:      "bad scheme redacts userinfo",
+			url:       "http://user:supersecretpw@redis.internal:6379/0",
+			wantSub:   "scheme must be redis or rediss",
+			forbidSub: "supersecretpw",
+		},
+		{
+			name:      "missing host redacts query secret",
+			url:       "redis:///0?password=supersecretpw",
+			wantSub:   "host is required",
+			forbidSub: "supersecretpw",
+		},
+		{
+			name:      "unparseable url redacts secret",
+			url:       "redis://user:supersecretpw@bad host:6379",
+			wantSub:   "rate_limit_store.url",
+			forbidSub: "supersecretpw",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadRLSConfig(t, "rate_limit_store:\n  type: redis\n  url: \""+tc.url+"\"\n")
+			if err == nil {
+				t.Fatalf("want error for url %q", tc.url)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("err=%q, want substring %q", err.Error(), tc.wantSub)
+			}
+			if strings.Contains(err.Error(), tc.forbidSub) {
+				t.Errorf("err=%q leaked secret %q", err.Error(), tc.forbidSub)
+			}
+		})
+	}
+}
+
+func TestRateLimitStore_ValidatesTLSCAFile(t *testing.T) {
+	t.Run("missing file", func(t *testing.T) {
+		_, err := loadRLSConfig(t, "rate_limit_store:\n  type: redis\n  url: rediss://redis:6379/0\n  tls:\n    ca_file: /nonexistent/ca.pem\n")
+		if err == nil || !strings.Contains(err.Error(), "rate_limit_store.tls.ca_file") {
+			t.Fatalf("err=%v, want ca_file read error", err)
+		}
+	})
+	t.Run("invalid PEM", func(t *testing.T) {
+		bad := filepath.Join(t.TempDir(), "bad.pem")
+		if err := os.WriteFile(bad, []byte("not a cert"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadRLSConfig(t, "rate_limit_store:\n  type: redis\n  url: rediss://redis:6379/0\n  tls:\n    ca_file: "+bad+"\n")
+		if err == nil || !strings.Contains(err.Error(), "PEM certificate") {
+			t.Fatalf("err=%v, want PEM parse error", err)
+		}
+	})
 }
 
 func TestTrustedProxies_AcceptsCIDRs(t *testing.T) {

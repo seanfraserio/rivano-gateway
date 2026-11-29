@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -433,4 +434,117 @@ func mustHash(t *testing.T, raw string) string {
 		t.Fatal(err)
 	}
 	return hash
+}
+
+func TestVerifyContext_CoalescesConcurrentCacheMisses(t *testing.T) {
+	const raw = "mcpgw_live_coalesce"
+	store := cheapStore(t, time.Minute,
+		KeyConfig{ID: "k1", Hash: "other-1"},
+		KeyConfig{ID: "k2", Hash: raw},
+	)
+
+	// Hold verifySlots so all callers enter singleflight together before the scan runs.
+	for range cap(store.verifySlots) {
+		store.verifySlots <- struct{}{}
+	}
+
+	const callers = 8
+	errs := make([]error, callers)
+	ids := make([]string, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	before := verifyHashCalls.Load()
+	for i := range callers {
+		go func(idx int) {
+			defer wg.Done()
+			ids[idx], errs[idx] = store.VerifyContext(context.Background(), raw)
+		}(i)
+	}
+
+	// Wait until the singleflight leader has queued on verifyAdmission.
+	deadline := time.After(2 * time.Second)
+	for len(store.verifyAdmission) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("leader never queued on verifyAdmission")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// Give followers a brief moment to join the in-flight singleflight group.
+	time.Sleep(20 * time.Millisecond)
+
+	for range cap(store.verifySlots) {
+		<-store.verifySlots
+	}
+	wg.Wait()
+
+	for i := range callers {
+		if errs[i] != nil || ids[i] != "k2" {
+			t.Fatalf("caller %d: id=%q err=%v, want k2/<nil>", i, ids[i], errs[i])
+		}
+	}
+	// Only one full scan (2 keys) should have executed across all 8 callers.
+	if calls := verifyHashCalls.Load() - before; calls != 2 {
+		t.Fatalf("argon2 verifyHash calls=%d, want 2 (1 coalesced scan of 2 keys)", calls)
+	}
+}
+
+func TestVerifyContext_FollowerSurvivesLeaderCancellation(t *testing.T) {
+	const raw = "mcpgw_live_follower_survives"
+	store := cheapStore(t, time.Minute, KeyConfig{ID: "k1", Hash: raw})
+
+	for range cap(store.verifySlots) {
+		store.verifySlots <- struct{}{}
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := store.VerifyContext(leaderCtx, raw)
+		leaderDone <- err
+	}()
+
+	// Wait until the leader is queued on verifySlots.
+	deadline := time.After(2 * time.Second)
+	for len(store.verifyAdmission) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("leader never queued")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	// Start a follower with a live context; it joins the leader's singleflight call.
+	followerDone := make(chan struct {
+		id  string
+		err error
+	}, 1)
+	go func() {
+		id, err := store.VerifyContext(context.Background(), raw)
+		followerDone <- struct {
+			id  string
+			err error
+		}{id: id, err: err}
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// Cancel the leader while verifySlots are still full, then release slots.
+	cancelLeader()
+	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader err=%v, want context.Canceled", err)
+	}
+	for range cap(store.verifySlots) {
+		<-store.verifySlots
+	}
+
+	select {
+	case res := <-followerDone:
+		if res.err != nil || res.id != "k1" {
+			t.Fatalf("follower id=%q err=%v, want k1/<nil>", res.id, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower did not complete after leader cancellation")
+	}
 }

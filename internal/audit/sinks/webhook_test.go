@@ -531,3 +531,74 @@ func TestWebhook_ExponentialBackoffDoublesUntilMax(t *testing.T) {
 		t.Fatalf("capped interval=%s, want 1s", got)
 	}
 }
+
+func TestWebhook_DoesNotRetryPermanent4xx(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(code)
+			}))
+			defer server.Close()
+
+			s, err := NewWebhookSink(WebhookConfig{
+				URL:             server.URL,
+				Method:          http.MethodPost,
+				FlushBatchLines: 10,
+				FlushBatchBytes: 1024,
+				Retry:           RetryConfig{MaxAttempts: 3, InitialInterval: time.Millisecond, MaxInterval: time.Millisecond},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Push([]byte(`{"a":1}` + "\n")); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Flush(context.Background()); err == nil {
+				t.Fatalf("expected error for HTTP %d", code)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("attempts=%d for HTTP %d, want 1 (permanent 4xx must not be retried)", got, code)
+			}
+		})
+	}
+}
+
+func TestWebhook_Retries408And429(t *testing.T) {
+	for _, code := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Add(1) == 1 {
+					w.WriteHeader(code)
+					return
+				}
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer server.Close()
+
+			s, err := NewWebhookSink(WebhookConfig{
+				URL:             server.URL,
+				Method:          http.MethodPost,
+				FlushBatchLines: 10,
+				FlushBatchBytes: 1024,
+				Retry:           RetryConfig{MaxAttempts: 2, InitialInterval: time.Millisecond, MaxInterval: time.Millisecond},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Push([]byte(`{"a":1}` + "\n")); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Flush(context.Background()); err != nil {
+				t.Fatalf("Flush(%d) failed: %v", code, err)
+			}
+			if got := attempts.Load(); got != 2 {
+				t.Fatalf("attempts=%d for HTTP %d, want 2", got, code)
+			}
+		})
+	}
+}

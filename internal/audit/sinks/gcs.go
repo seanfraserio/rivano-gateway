@@ -46,9 +46,12 @@ type storageUploader struct {
 }
 
 func (u *storageUploader) UploadObject(ctx context.Context, req objectUploadRequest) error {
-	w := u.client.Bucket(req.Bucket).Object(req.Key).NewWriter(ctx)
+	uploadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	w := u.client.Bucket(req.Bucket).Object(req.Key).NewWriter(uploadCtx)
 	w.ContentType = req.ContentType
 	if _, err := io.Copy(w, bytes.NewReader(req.Body)); err != nil {
+		cancel()
 		_ = w.Close()
 		return err
 	}

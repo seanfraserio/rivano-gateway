@@ -88,6 +88,10 @@ func TestDefaultDeny_ServerInitiatedMessagesStillDenied(t *testing.T) {
 		"custom notification":     `{"jsonrpc":"2.0","method":"notifications/custom","params":{}}`,
 		"list_changed notif":      `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`,
 		"resources/read from srv": `{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"file:///x"}}`,
+		"initialize from srv":     `{"jsonrpc":"2.0","id":4,"method":"initialize","params":{}}`,
+		"ping from srv":           `{"jsonrpc":"2.0","id":5,"method":"ping"}`,
+		"tools/list from srv":     `{"jsonrpc":"2.0","id":6,"method":"tools/list"}`,
+		"initialized from srv":    `{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 	} {
 		env, err := mcp.Parse([]byte(body))
 		if err != nil {
@@ -113,5 +117,17 @@ func TestDefaultDeny_UnvalidatedResponseEnvelopeStaysDenied(t *testing.T) {
 	}
 	if d := e.Evaluate("p", bad, "server_to_client", nil); d.Action != "deny" || d.RuleID != "default_deny" {
 		t.Fatalf("decision=%+v, want deny/default_deny", d)
+	}
+}
+
+func TestMatchGlob_MatchesAcrossSlashes(t *testing.T) {
+	if !MatchGlob("github/*", "github/delete_repo") {
+		t.Fatal("expected github/* to match github/delete_repo")
+	}
+	if !MatchGlob("*delete*", "org/github/delete_repo") {
+		t.Fatal("expected *delete* to match org/github/delete_repo")
+	}
+	if MatchGlob("[invalid", "a") {
+		t.Fatal("expected invalid glob pattern to return false")
 	}
 }

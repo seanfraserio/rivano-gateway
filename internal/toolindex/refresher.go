@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 )
 
 // UpstreamSpec names a single MCP upstream server.
@@ -122,7 +124,7 @@ func NewRefresher(idx *Index, upstreams []UpstreamSpec, interval time.Duration) 
 		idx:                   idx,
 		upstreams:             upstreams,
 		interval:              interval,
-		hc:                    &http.Client{Timeout: 10 * time.Second},
+		hc:                    &http.Client{Timeout: 10 * time.Second, CheckRedirect: netsec.RejectRedirect},
 		failureInitialBackoff: defaultFailureInitialBackoff,
 		failureMaxBackoff:     defaultFailureMaxBackoff,
 		now:                   time.Now,
@@ -479,7 +481,7 @@ func (r *Refresher) fetchPage(ctx context.Context, up UpstreamSpec, cursor strin
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamMCPURL(up.URL), bytes.NewReader(reqBody))
 	if err != nil {
-		return nil, "", listMeta{}, 0, err
+		return nil, "", listMeta{}, 0, netsec.SanitizeURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	// Streamable HTTP servers answer 406 unless both types are acceptable.
@@ -487,7 +489,7 @@ func (r *Refresher) fetchPage(ctx context.Context, up UpstreamSpec, cursor strin
 
 	resp, err := r.hc.Do(req)
 	if err != nil {
-		return nil, "", listMeta{}, 0, err
+		return nil, "", listMeta{}, 0, netsec.SanitizeURLError(err)
 	}
 	defer resp.Body.Close()
 

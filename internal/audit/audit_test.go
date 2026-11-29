@@ -558,3 +558,50 @@ func TestLogger_closeDrainsCompressionAndAllowsSubsequentLoggers(t *testing.T) {
 		t.Fatal("second logger failed to compress after first logger closed")
 	}
 }
+
+func TestLogger_WriteAfterCloseIsNoOp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "closed.jsonl")
+	sink := &captureSink{}
+	l, err := NewLogger(path, 1, false, WithSink(sink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Write(Entry{Method: "tools/call", Action: "allow"})
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Writing after Close must return early without touching the closed file or sink.
+	l.Write(Entry{Method: "tools/call", Action: "deny"})
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterInfo.Size() != beforeInfo.Size() {
+		t.Fatalf("file size changed after Close: before=%d after=%d", beforeInfo.Size(), afterInfo.Size())
+	}
+	if len(sink.lines) != 1 {
+		t.Fatalf("sink received %d lines, want 1 (post-close write must not forward to sink)", len(sink.lines))
+	}
+}
+
+func TestGzipFile_KeepsOriginalWhenArchiveCannotBeCreated(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "audit.jsonl.1")
+	if err := os.WriteFile(src, []byte(`{"action":"allow"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Create a directory at src+".gz" so os.OpenFile fails; original must survive.
+	if err := os.Mkdir(src+".gz", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gzipFile(src)
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("original uncompressed audit file was removed despite gzip failure: %v", err)
+	}
+}

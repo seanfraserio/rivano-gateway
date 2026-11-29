@@ -430,3 +430,44 @@ func TestCIMD_OverloadNotCachedAndDoesNotEvict(t *testing.T) {
 		t.Fatalf("ClientName=%q, want ok", md.ClientName)
 	}
 }
+
+func TestCIMD_RejectsUserinfoAndFragment(t *testing.T) {
+	c := NewCIMDFetcher(CIMDConfig{AllowPrivateTargets: true})
+	cases := map[string]struct {
+		url     string
+		wantSub string
+		secret  string
+	}{
+		"userinfo with password": {
+			url:     "https://alice:super-secret@example.com/client.json",
+			wantSub: "userinfo",
+			secret:  "super-secret",
+		},
+		"userinfo username only": {
+			url:     "https://alice@example.com/client.json",
+			wantSub: "userinfo",
+		},
+		"fragment": {
+			url:     "https://example.com/client.json#section",
+			wantSub: "fragment",
+		},
+		"empty fragment hash": {
+			url:     "https://example.com/client.json#",
+			wantSub: "fragment",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := c.Fetch(t.Context(), tc.url)
+			if err == nil {
+				t.Fatalf("Fetch(%q) succeeded, want error containing %q", tc.url, tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("err=%v, want substring %q", err, tc.wantSub)
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("err=%v leaked secret %q", err, tc.secret)
+			}
+		})
+	}
+}

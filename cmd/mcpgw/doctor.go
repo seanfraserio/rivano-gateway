@@ -280,14 +280,14 @@ func checkAuditDir(c config.AuditConfig, add func(string, string, string, time.D
 		add("audit.path", "error", fmt.Sprintf("%s is not a directory", dir), time.Since(t0))
 		return
 	}
-	// Probe writability with a temp file, then remove it. This is cheaper
-	// than opening a fresh audit logger which would also rotate.
-	probe := filepath.Join(dir, ".mcpgw_doctor_probe")
-	f, err := os.OpenFile(probe, os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 -- probe path is composed from operator config + constant suffix.
+	// Probe writability with a unique temp file, then remove it. Using
+	// CreateTemp avoids predictable-path symlink and concurrent-run races.
+	f, err := os.CreateTemp(dir, ".mcpgw_doctor_probe_*")
 	if err != nil {
 		add("audit.path", "error", err.Error(), time.Since(t0))
 		return
 	}
+	probe := f.Name()
 	_ = f.Close()
 	_ = os.Remove(probe)
 	add("audit.path", "ok", fmt.Sprintf("%s is writable", dir), time.Since(t0))
@@ -300,13 +300,14 @@ func checkUpstreams(ctx context.Context, ups []config.Upstream, add func(string,
 	}
 	for _, u := range ups {
 		t0 := time.Now()
+		safeURL := netsec.RedactURL(u.URL)
 		tools, latency, err := pingToolsList(ctx, u.URL)
 		name := "upstream." + u.Name
 		if err != nil {
-			add(name, "error", fmt.Sprintf("%s: %s", u.URL, err.Error()), time.Since(t0))
+			add(name, "error", fmt.Sprintf("%s: %s", safeURL, netsec.SanitizeURLError(err).Error()), time.Since(t0))
 			continue
 		}
-		add(name, "ok", fmt.Sprintf("%s → %d tools in %s", u.URL, len(tools), latency.Round(time.Millisecond)), time.Since(t0))
+		add(name, "ok", fmt.Sprintf("%s → %d tools in %s", safeURL, len(tools), latency.Round(time.Millisecond)), time.Since(t0))
 	}
 }
 
@@ -321,10 +322,10 @@ func checkOAuth(ctx context.Context, c config.OAuthConfig, add func(string, stri
 		Leeway:         c.Leeway,
 	})
 	if err != nil {
-		add("oauth.verifier", "error", err.Error(), time.Since(t0))
+		add("oauth.verifier", "error", netsec.SanitizeURLError(err).Error(), time.Since(t0))
 		return
 	}
-	add("oauth.verifier", "ok", fmt.Sprintf("issuer=%s jwks=%s", c.Issuer, c.JWKSURL), time.Since(t0))
+	add("oauth.verifier", "ok", fmt.Sprintf("issuer=%s jwks=%s", netsec.RedactURL(c.Issuer), netsec.RedactURL(c.JWKSURL)), time.Since(t0))
 }
 
 func checkOTLP(ctx context.Context, c config.TelemetryConfig, add func(string, string, string, time.Duration)) {

@@ -118,3 +118,48 @@ func TestTaskAffinity_ConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTaskAffinity_PurgesExpiredBeforeEvictingActive(t *testing.T) {
+	a, now := affinityAt(t, 2, time.Hour)
+	a.Put("alice", "old", "u1")
+	*now = now.Add(30 * time.Minute)
+	a.Put("bob", "active", "u2")
+	// Touch old? No, let old expire while active is still valid.
+	*now = now.Add(31 * time.Minute) // old is 61m (expired), active is 31m (valid)
+	a.Put("carol", "new", "u3")
+	if _, ok := a.Get("bob", "active"); !ok {
+		t.Fatal("active pin was evicted instead of purging expired entry")
+	}
+	if _, ok := a.Get("carol", "new"); !ok {
+		t.Fatal("new pin missing")
+	}
+}
+
+func TestTaskAffinity_PerPrincipalCapProtectsOtherTenants(t *testing.T) {
+	a, _ := affinityAt(t, 8, time.Hour) // maxPerPrincipal = 2
+	a.Put("victim", "v1", "u1")
+	a.Put("victim", "v2", "u1")
+
+	// Noisy tenant inserts far more than total capacity.
+	for i := 0; i < 20; i++ {
+		a.Put("noisy", fmt.Sprintf("n%d", i), "u2")
+	}
+
+	// Victim's pins must survive because noisy is capped at 2 entries.
+	if _, ok := a.Get("victim", "v1"); !ok {
+		t.Fatal("victim v1 was evicted by noisy tenant")
+	}
+	if _, ok := a.Get("victim", "v2"); !ok {
+		t.Fatal("victim v2 was evicted by noisy tenant")
+	}
+	// Noisy keeps only its 2 most recent pins.
+	if _, ok := a.Get("noisy", "n18"); !ok {
+		t.Fatal("noisy n18 should be retained")
+	}
+	if _, ok := a.Get("noisy", "n19"); !ok {
+		t.Fatal("noisy n19 should be retained")
+	}
+	if _, ok := a.Get("noisy", "n0"); ok {
+		t.Fatal("noisy n0 should have been evicted by per-principal cap")
+	}
+}

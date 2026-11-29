@@ -16,6 +16,11 @@ func TestParseRejectsAmbiguousProtocolFields(t *testing.T) {
 		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read","arguments":{},"Arguments":{}}}`,
 		`{"jsonrpc":"2.0","method":"tasks/get","params":{"taskId":"a","TaskId":"b"}}`,
 		`{"jsonrpc":"2.0","method":"ping","params":{"_meta":{},"_Meta":{}}}`,
+		`{"jsonrpc":"2.0","method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25","io.modelcontextprotocol/ProtocolVersion":"2026-07-28"}}}`,
+		`{"jsonrpc":"2.0","method":"ping","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"s1","io.modelcontextprotocol/SubscriptionId":"s2"}}}`,
+		`{"jsonrpc":"2.0","method":"ping","params":{"_meta":{"traceparent":"a","Traceparent":"b"}}}`,
+		`{"jsonrpc":"2.0","method":"ping","params":{"_meta":{"tracestate":"a","Tracestate":"b"}}}`,
+		`{"jsonrpc":"2.0","method":"ping","params":{"_meta":{"traceparent":"a","traceparent":"b"}}}`,
 	} {
 		t.Run(body, func(t *testing.T) {
 			if _, err := Parse([]byte(body)); err == nil {
@@ -66,5 +71,22 @@ func TestCheckUniqueKeys(t *testing.T) {
 				t.Fatalf("accepted ambiguous object: %s", body)
 			}
 		})
+	}
+}
+
+func TestParseToolsCallArgumentsMustBeObject(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read","arguments":null}}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read","arguments":[]}}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read","arguments":"str"}}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read","arguments":42}}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read","arguments":true}}`,
+	} {
+		if _, err := Parse([]byte(body)); err == nil {
+			t.Errorf("accepted non-object arguments: %s", body)
+		}
+	}
+	if _, err := Parse([]byte(`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read","arguments": { "a": 1 }}}`)); err != nil {
+		t.Fatalf("rejected valid object arguments: %v", err)
 	}
 }

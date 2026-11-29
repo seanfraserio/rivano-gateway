@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -112,6 +113,7 @@ type KeyStore struct {
 	negative        map[[32]byte]negativeEntry // negative: invalid or expired keys
 	verifySlots     chan struct{}
 	verifyAdmission chan struct{}
+	verifyGroup     singleflight.Group
 }
 
 type keyEntry struct {
@@ -199,21 +201,69 @@ func (s *KeyStore) Verify(presented string) (string, error) {
 }
 
 // VerifyContext verifies an API key while bounding both active Argon2 work and
-// the number of cache misses waiting for that work. A full admission set fails
-// fast with ErrBusy; a request canceled while queued returns its context error.
+// the number of cache misses waiting for that work. Concurrent cache misses for
+// the same key against the same keyset generation coalesce through singleflight
+// so only one Argon2 scan runs. A full admission set fails fast with ErrBusy; a
+// request canceled while queued returns its context error.
 func (s *KeyStore) VerifyContext(ctx context.Context, presented string) (string, error) {
 	if presented == "" {
 		return "", ErrMissing
 	}
-	now := time.Now()
 	cacheKey := sha256.Sum256([]byte(presented))
-	if id, err, ok := s.cached(cacheKey, now); ok {
+	for {
+		if id, err, ok := s.cached(cacheKey, time.Now()); ok {
+			return id, err
+		}
+		entries := s.keys.Load()
+		if entries == nil {
+			return "", ErrInvalid
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		default:
+		}
+
+		// Key the singleflight group by both the live keyset snapshot pointer
+		// and cacheKey so a Swap never coalesces with an in-flight pre-Swap scan.
+		sfKey := fmt.Sprintf("%p:%x", entries, cacheKey)
+		var isLeader atomic.Bool
+		ch := s.verifyGroup.DoChan(sfKey, func() (any, error) {
+			isLeader.Store(true)
+			return s.verifyUncached(ctx, entries, cacheKey, presented)
+		})
+
+		select {
+		case r := <-ch:
+			if r.Err != nil {
+				// If a coalesced leader's context was canceled while our own
+				// context is still live, retry rather than failing this caller.
+				if (errors.Is(r.Err, context.Canceled) || errors.Is(r.Err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return "", r.Err
+			}
+			id, _ := r.Val.(string)
+			return id, nil
+		case <-ctx.Done():
+			if isLeader.Load() {
+				<-ch
+			}
+			return "", ctx.Err()
+		}
+	}
+}
+
+func (s *KeyStore) verifyUncached(ctx context.Context, entries *[]keyEntry, cacheKey [32]byte, presented string) (string, error) {
+	if id, err, ok := s.cached(cacheKey, time.Now()); ok {
 		return id, err
 	}
-	entries := s.keys.Load()
-	if entries == nil {
-		return "", ErrInvalid
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	default:
 	}
+
 	// Cache hits return above and never consume admission or a worker slot.
 	select {
 	case s.verifyAdmission <- struct{}{}:
@@ -233,6 +283,9 @@ func (s *KeyStore) VerifyContext(ctx context.Context, presented string) (string,
 	defer func() { <-s.verifySlots }()
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if id, err, ok := s.cached(cacheKey, time.Now()); ok {
+		return id, err
 	}
 	// Constant-time lookup over the key set: iterate ALL keys with no early
 	// return on match, so the number of argon2 verifications does not depend on
@@ -262,7 +315,7 @@ func (s *KeyStore) VerifyContext(ctx context.Context, presented string) (string,
 		return "", err
 	}
 	// Queuing and Argon2 can outlast expiry; decide/cache against completion time.
-	now = time.Now()
+	now := time.Now()
 	if !matched {
 		// Negative cache: a REPEATED spray of the same invalid key now returns
 		// ErrInvalid in O(1) instead of forcing another full O(n_keys) argon2

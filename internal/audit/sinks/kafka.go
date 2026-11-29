@@ -68,7 +68,7 @@ func NewKafkaSink(cfg KafkaConfig) (*KafkaSink, error) {
 	// sends audit records in clear text. "plain" transmits the password
 	// itself; SCRAM protects the password exchange but not the records. Ship
 	// it, but make the exposure explicit at construction.
-	if cfg.SASLMechanism != "" && !cfg.TLSEnabled {
+	if cfg.SASLMechanism != "" && !kafkaTLSConfigured(cfg) {
 		slog.Warn("kafka audit sink: SASL is configured without TLS; broker credentials and audit records traverse the network unencrypted — set tls.enabled with a trusted ca_file",
 			"brokers", cfg.Brokers, "mechanism", cfg.SASLMechanism)
 	}
@@ -202,9 +202,13 @@ func newKeyExtractor(field string) (partitionKeyExtractor, error) {
 	}, nil
 }
 
+func kafkaTLSConfigured(cfg KafkaConfig) bool {
+	return cfg.TLSEnabled || cfg.CAFile != "" || cfg.CertFile != "" || cfg.KeyFile != "" || cfg.TLSSkipVerify
+}
+
 func buildTransport(cfg KafkaConfig) (*kafka.Transport, error) {
 	t := &kafka.Transport{ClientID: "mcpgw"}
-	if cfg.TLSEnabled {
+	if kafkaTLSConfigured(cfg) {
 		tlsCfg, err := buildTLSConfig(cfg)
 		if err != nil {
 			return nil, err

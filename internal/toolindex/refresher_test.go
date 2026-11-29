@@ -218,3 +218,54 @@ func TestRefresher_RejectsInvalidJSONRPCAndOversizeNonSSE(t *testing.T) {
 		})
 	}
 }
+
+func TestRefresher_RejectsRedirectsAndSanitizesURLErrors(t *testing.T) {
+	t.Run("rejects redirect", func(t *testing.T) {
+		hitTarget := false
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hitTarget = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(target.Close)
+
+		redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/mcp", http.StatusFound)
+		}))
+		t.Cleanup(redirector.Close)
+
+		r := NewRefresher(New(), []UpstreamSpec{{Name: "up", URL: redirector.URL}}, time.Hour)
+		if err := r.RefreshOnce(t.Context()); err == nil {
+			t.Fatal("expected error when upstream redirects")
+		}
+		if hitTarget {
+			t.Fatal("refresher followed HTTP redirect")
+		}
+	})
+
+	t.Run("redacts credentials in error and stats", func(t *testing.T) {
+		// Dead listener so http.Client.Do fails with *url.Error containing the URL.
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		deadURL := dead.URL
+		dead.Close()
+
+		withCreds := strings.Replace(deadURL, "http://", "http://alice:supersecretpw@", 1) + "?api_key=tokensecret"
+		r := NewRefresher(New(), []UpstreamSpec{{Name: "up", URL: withCreds}}, time.Hour)
+		err := r.RefreshOnce(t.Context())
+		if err == nil {
+			t.Fatal("expected error from dead upstream")
+		}
+		stats := r.Stats()
+		check := []string{err.Error()}
+		check = append(check, stats.LastErrors...)
+		for _, b := range stats.Backoffs {
+			check = append(check, b.LastError)
+		}
+		for _, s := range check {
+			for _, secret := range []string{"supersecretpw", "tokensecret"} {
+				if strings.Contains(s, secret) {
+					t.Errorf("secret %q leaked in %q", secret, s)
+				}
+			}
+		}
+	})
+}
