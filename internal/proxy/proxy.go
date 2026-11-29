@@ -343,6 +343,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	principal := rateLimitSubkey(h.principalKey(ai, r), env)
 
+	// Base audit entry shared by every termination path. SessionID stays empty
+	// until the session token's MAC verifies (see the unwrap below); an
+	// unverified client-supplied value must never become an audit field.
+	base := audit.Entry{
+		Principal:       principal,
+		Method:          env.Method,
+		ToolName:        env.ToolName(),
+		AuthKeyID:       ai.keyID,
+		AuthResult:      ai.result,
+		OAuthClientID:   ai.oauthClientID,
+		OAuthClientName: ai.oauthClientName,
+		Scopes:          ai.scopes,
+	}
+
+	// auditStripped carries the count of UI blocks removed by strip_app through
+	// to the finish call. It is only non-zero when strip_app fires and actually
+	// finds UI blocks in the upstream response.
+	var auditStripped int
+
+	// finish writes a single audit line and stamps the elapsed latency.
+	// Used by every exit branch to keep "audit exactly once" trivial to verify.
+	finish := func(action, ruleID, errKind string) {
+		e := base
+		e.Action = action
+		e.RuleID = ruleID
+		e.ErrorKind = errKind
+		e.LatencyMS = time.Since(start).Milliseconds()
+		e.Stripped = auditStripped
+		h.audit.Write(e)
+	}
+
 	// Anti-smuggling: the 2026-07-28 routing headers (Mcp-Method, Mcp-Name)
 	// let intermediaries route without reading the body. If a client sends
 	// them, they MUST agree with the parsed body — otherwise a header-routing
@@ -351,36 +382,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// reconciled. Mcp-Name is only cross-checked on tools/call: on
 	// prompts/resources methods it names an entity mcpgw does not model, so it
 	// is forwarded verbatim instead.
+	rejectHeaderMismatch := func() {
+		writeJSONRPCError(w, 400, `{"jsonrpc":"2.0","error":{"code":-32020,"message":"header_mismatch"}}`)
+		finish("reject", "", "header_mismatch")
+	}
 	if len(r.Header.Values("Mcp-Method")) > 1 || len(r.Header.Values("Mcp-Name")) > 1 || len(r.Header.Values("MCP-Protocol-Version")) > 1 {
-		h.rejectHeaderMismatch(w, start, env, principal, ai)
+		rejectHeaderMismatch()
 		return
 	}
 	if hm := r.Header.Get("Mcp-Method"); hm != "" && hm != env.Method {
-		h.rejectHeaderMismatch(w, start, env, principal, ai)
+		rejectHeaderMismatch()
 		return
 	}
 	if hn := r.Header.Get("Mcp-Name"); hn != "" && env.Method == "tools/call" && mcp.DecodeHeaderValue(hn) != env.ToolName() {
-		h.rejectHeaderMismatch(w, start, env, principal, ai)
+		rejectHeaderMismatch()
 		return
 	}
 
 	dialect := mcp.ResolveDialect(env.MetaProtocolVersion, r.Header.Get("MCP-Protocol-Version"))
+	base.ProtocolVersion = dialect.Version
 	if dialect.Version != "" && h.allowedProtocolVersions != nil && !h.allowedProtocolVersions[dialect.Version] {
 		writeJSONRPCError(w, 400, `{"jsonrpc":"2.0","error":{"code":-32022,"message":"unsupported_protocol_version"}}`)
-		h.audit.Write(audit.Entry{
-			Principal:       principal,
-			Method:          env.Method,
-			ToolName:        env.ToolName(),
-			ProtocolVersion: dialect.Version,
-			AuthKeyID:       ai.keyID,
-			AuthResult:      ai.result,
-			OAuthClientID:   ai.oauthClientID,
-			OAuthClientName: ai.oauthClientName,
-			Scopes:          ai.scopes,
-			Action:          "reject",
-			ErrorKind:       "unsupported_protocol_version",
-			LatencyMS:       time.Since(start).Milliseconds(),
-		})
+		finish("reject", "", "unsupported_protocol_version")
 		return
 	}
 
@@ -412,38 +435,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setRequestSpanAttrs(span, env, principal, len(body), ai)
 	if dialect.Version != "" {
 		span.SetAttributes(attribute.String(telemetry.AttrProtocolVersion, dialect.Version))
-	}
-
-	// Base audit entry shared by every termination path. SessionID stays empty
-	// until the session token's MAC verifies (see the unwrap below); an
-	// unverified client-supplied value must never become an audit field.
-	base := audit.Entry{
-		Principal:       principal,
-		Method:          env.Method,
-		ToolName:        env.ToolName(),
-		ProtocolVersion: dialect.Version,
-		AuthKeyID:       ai.keyID,
-		AuthResult:      ai.result,
-		OAuthClientID:   ai.oauthClientID,
-		OAuthClientName: ai.oauthClientName,
-		Scopes:          ai.scopes,
-	}
-
-	// auditStripped carries the count of UI blocks removed by strip_app through
-	// to the finish call. It is only non-zero when strip_app fires and actually
-	// finds UI blocks in the upstream response.
-	var auditStripped int
-
-	// finish writes a single audit line and stamps the elapsed latency.
-	// Used by every exit branch to keep "audit exactly once" trivial to verify.
-	finish := func(action, ruleID, errKind string) {
-		e := base
-		e.Action = action
-		e.RuleID = ruleID
-		e.ErrorKind = errKind
-		e.LatencyMS = time.Since(start).Milliseconds()
-		e.Stripped = auditStripped
-		h.audit.Write(e)
 	}
 
 	dec := runtime.Engine.Evaluate(principal, env, "client_to_server", ai.identity)
@@ -1291,24 +1282,6 @@ type authInfo struct {
 // auditReject writes the audit line for a request rejected before its JSON-RPC
 // envelope was parsed (rate limit, oversize/unreadable body, parse error).
 // Method/tool/session are absent — action=reject plus error_kind say why.
-// rejectHeaderMismatch writes the -32020 HeaderMismatch error and audits it.
-func (h *Handler) rejectHeaderMismatch(w http.ResponseWriter, start time.Time, env *mcp.Envelope, principal string, ai authInfo) {
-	writeJSONRPCError(w, 400, `{"jsonrpc":"2.0","error":{"code":-32020,"message":"header_mismatch"}}`)
-	h.audit.Write(audit.Entry{
-		Principal:       principal,
-		Method:          env.Method,
-		ToolName:        env.ToolName(),
-		AuthKeyID:       ai.keyID,
-		AuthResult:      ai.result,
-		OAuthClientID:   ai.oauthClientID,
-		OAuthClientName: ai.oauthClientName,
-		Scopes:          ai.scopes,
-		Action:          "reject",
-		ErrorKind:       "header_mismatch",
-		LatencyMS:       time.Since(start).Milliseconds(),
-	})
-}
-
 func (h *Handler) auditReject(start time.Time, errKind string) {
 	h.audit.Write(audit.Entry{
 		Action:    "reject",
@@ -1665,33 +1638,6 @@ func isEventStream(contentType string) bool {
 	return strings.EqualFold(mediaType, "text/event-stream")
 }
 
-func rateLimitIdentity(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	if r.RemoteAddr != "" {
-		return r.RemoteAddr
-	}
-	return "unknown-client"
-}
-
-// principalKey returns the effective namespaced principal used as the keying
-// primitive for policy rate-limiting and audit (SEP-2567). OAuth principals
-// arrive pre-namespaced from the verifier; API keys and the anonymous IP
-// fallback are namespaced here. Prefixes are owned by the gateway so caller
-// values can never collide across namespaces.
-func principalKey(ai authInfo, r *http.Request) string {
-	switch {
-	case ai.principal != "":
-		return ai.principal
-	case ai.keyID != "":
-		return "key:" + ai.keyID
-	default:
-		return "ip:" + rateLimitIdentity(r)
-	}
-}
-
 // rateLimitSubkey is the single extension point for SEP-2567 explicit state
 // handles. It returns the principal unchanged today; a future opt-in could fold
 // a per-tool handle extracted from env into the key. Handles are not
@@ -1762,27 +1708,11 @@ func authFailureHTTPStatus(result string) int {
 // key. Tighter than dot-counting: API keys may contain dots and base64url-ish
 // text, but they should not accidentally parse as compact JWS headers.
 func looksLikeJWT(s string) bool {
-	if len(s) < 100 { // header.payload.signature must be long
+	if len(s) < 100 || !oauth.IsCompactJWS(s) { // header.payload.signature must be long
 		return false
 	}
-	parts := strings.SplitN(s, ".", 4)
-	if len(parts) != 3 {
-		return false
-	}
-	for _, p := range parts {
-		if p == "" {
-			return false
-		}
-		for _, c := range p {
-			if !(c == '-' || c == '_' ||
-				(c >= 'A' && c <= 'Z') ||
-				(c >= 'a' && c <= 'z') ||
-				(c >= '0' && c <= '9')) {
-				return false
-			}
-		}
-	}
-	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	hdrSeg, _, _ := strings.Cut(s, ".")
+	headerBytes, err := base64.RawURLEncoding.DecodeString(hdrSeg)
 	if err != nil {
 		return false
 	}

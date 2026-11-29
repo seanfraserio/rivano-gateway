@@ -126,3 +126,24 @@ func TestRunHealthcheckDerivesTLSFromConfig(t *testing.T) {
 		t.Fatalf("healthcheck --config with TLS failed: %v", err)
 	}
 }
+
+func TestRunHealthcheck_RejectsRedirects(t *testing.T) {
+	hitTarget := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitTarget = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/healthz", http.StatusFound)
+	}))
+	t.Cleanup(redirector.Close)
+
+	if err := runHealthcheck([]string{"--url=" + redirector.URL + "/healthz"}); err == nil {
+		t.Fatal("expected runHealthcheck to reject HTTP redirect")
+	}
+	if hitTarget {
+		t.Fatal("runHealthcheck followed HTTP redirect")
+	}
+}

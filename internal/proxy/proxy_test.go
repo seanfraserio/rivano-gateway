@@ -71,7 +71,7 @@ func TestPrincipalKey(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := principalKey(c.ai, mkReq(c.addr)); got != c.want {
+			if got := (&Handler{}).principalKey(c.ai, mkReq(c.addr)); got != c.want {
 				t.Errorf("principalKey = %q, want %q", got, c.want)
 			}
 		})

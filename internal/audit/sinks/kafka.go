@@ -3,7 +3,6 @@ package sinks
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"os"
@@ -34,11 +33,7 @@ type KafkaConfig struct {
 	FlushBatchLines   int
 	FlushBatchBytes   int
 
-	TLSEnabled    bool
-	CAFile        string
-	CertFile      string
-	KeyFile       string
-	TLSSkipVerify bool
+	TLS netsec.TLSOptions
 
 	SASLMechanism string
 	SASLUsername  string
@@ -60,7 +55,7 @@ type KafkaSink struct {
 }
 
 func NewKafkaSink(cfg KafkaConfig) (*KafkaSink, error) {
-	if cfg.TLSSkipVerify {
+	if cfg.TLS.SkipVerify {
 		slog.Warn("kafka audit sink: TLS certificate verification is DISABLED (skip_verify) — audit records may be sent to an impersonated broker; never use in production",
 			"brokers", cfg.Brokers)
 	}
@@ -68,7 +63,7 @@ func NewKafkaSink(cfg KafkaConfig) (*KafkaSink, error) {
 	// sends audit records in clear text. "plain" transmits the password
 	// itself; SCRAM protects the password exchange but not the records. Ship
 	// it, but make the exposure explicit at construction.
-	if cfg.SASLMechanism != "" && !kafkaTLSConfigured(cfg) {
+	if cfg.SASLMechanism != "" && !cfg.TLS.Configured() {
 		slog.Warn("kafka audit sink: SASL is configured without TLS; broker credentials and audit records traverse the network unencrypted — set tls.enabled with a trusted ca_file",
 			"brokers", cfg.Brokers, "mechanism", cfg.SASLMechanism)
 	}
@@ -202,14 +197,10 @@ func newKeyExtractor(field string) (partitionKeyExtractor, error) {
 	}, nil
 }
 
-func kafkaTLSConfigured(cfg KafkaConfig) bool {
-	return cfg.TLSEnabled || cfg.CAFile != "" || cfg.CertFile != "" || cfg.KeyFile != "" || cfg.TLSSkipVerify
-}
-
 func buildTransport(cfg KafkaConfig) (*kafka.Transport, error) {
 	t := &kafka.Transport{ClientID: "mcpgw"}
-	if kafkaTLSConfigured(cfg) {
-		tlsCfg, err := buildTLSConfig(cfg)
+	if cfg.TLS.Configured() {
+		tlsCfg, err := cfg.TLS.ClientConfig()
 		if err != nil {
 			return nil, err
 		}
@@ -223,10 +214,6 @@ func buildTransport(cfg KafkaConfig) (*kafka.Transport, error) {
 		t.SASL = mech
 	}
 	return t, nil
-}
-
-func buildTLSConfig(cfg KafkaConfig) (*tls.Config, error) {
-	return netsec.ClientTLSConfig(cfg.CAFile, cfg.CertFile, cfg.KeyFile, cfg.TLSSkipVerify)
 }
 
 func buildSASLMechanism(cfg KafkaConfig) (sasl.Mechanism, error) {

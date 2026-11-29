@@ -366,6 +366,13 @@ func streamSSEWithPolicy(w http.ResponseWriter, resp *http.Response, o sseStream
 	}
 
 	s := NewScanner(body, maxFrameBytes)
+	truncateStream := func(msg string, frames int) {
+		slog.Error(msg, "frames", frames, "limit", frameLimit, "principal", principal)
+		errKind = "sse_truncated"
+		if _, werr := w.Write(sseTruncatedEvent); werr == nil {
+			_ = flushWithDeadline(rc)
+		}
+	}
 streamLoop:
 	for {
 		f, err := s.Next()
@@ -377,11 +384,7 @@ streamLoop:
 			if len(f.Data) == 0 {
 				controlTotal++
 				if controlTotal > frameLimit {
-					slog.Error("sse stream control frame limit exceeded", "frames", controlTotal, "limit", frameLimit, "principal", principal)
-					errKind = "sse_truncated"
-					if _, werr := w.Write(sseTruncatedEvent); werr == nil {
-						_ = flushWithDeadline(rc)
-					}
+					truncateStream("sse stream control frame limit exceeded", controlTotal)
 					break streamLoop
 				}
 				if _, werr := w.Write(f.Raw); werr != nil {
@@ -396,12 +399,8 @@ streamLoop:
 			}
 			total++
 			if total > frameLimit {
-				slog.Error("sse stream frame limit exceeded", "frames", total, "limit", frameLimit, "principal", principal)
-				errKind = "sse_truncated"
-				if _, werr := w.Write(sseTruncatedEvent); werr == nil {
-					_ = flushWithDeadline(rc)
-				}
-				break
+				truncateStream("sse stream frame limit exceeded", total)
+				break streamLoop
 			}
 			// Response frames (result/error, no method) fail Parse, so the
 			// scanner leaves Envelope nil. Synthesize one carrying the

@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 )
 
 func TestBuffer_DropsWhenFull(t *testing.T) {
@@ -220,8 +222,7 @@ func TestWebhookSink_warningsLogHostOnly(t *testing.T) {
 		Method:          http.MethodPost,
 		FlushBatchLines: 10,
 		FlushBatchBytes: 1024,
-		TLSEnabled:      true,
-		TLSSkipVerify:   true,
+		TLS:             netsec.TLSOptions{Enabled: true, SkipVerify: true},
 		Retry:           RetryConfig{MaxAttempts: 1, InitialInterval: time.Millisecond, MaxInterval: time.Millisecond},
 	})
 	if err != nil {
@@ -344,7 +345,7 @@ func TestWebhookSink_TLSVerificationFailsWithoutCAButSkipVerifyWorks(t *testing.
 		FlushBatchLines: 10,
 		FlushBatchBytes: 1024,
 		Retry:           RetryConfig{MaxAttempts: 1, InitialInterval: time.Millisecond, MaxInterval: time.Millisecond},
-		TLSEnabled:      true,
+		TLS:             netsec.TLSOptions{Enabled: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -367,8 +368,7 @@ func TestWebhookSink_TLSVerificationFailsWithoutCAButSkipVerifyWorks(t *testing.
 		FlushBatchLines: 10,
 		FlushBatchBytes: 1024,
 		Retry:           RetryConfig{MaxAttempts: 1, InitialInterval: time.Millisecond, MaxInterval: time.Millisecond},
-		TLSEnabled:      true,
-		TLSSkipVerify:   true,
+		TLS:             netsec.TLSOptions{Enabled: true, SkipVerify: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -428,10 +428,12 @@ func TestWebhookSink_MutualTLS(t *testing.T) {
 		FlushBatchLines: 10,
 		FlushBatchBytes: 1024,
 		Retry:           RetryConfig{MaxAttempts: 1, InitialInterval: time.Millisecond, MaxInterval: time.Millisecond},
-		TLSEnabled:      true,
-		CAFile:          caFile,
-		CertFile:        clientCertFile,
-		KeyFile:         clientKeyFile,
+		TLS: netsec.TLSOptions{
+			Enabled:  true,
+			CAFile:   caFile,
+			CertFile: clientCertFile,
+			KeyFile:  clientKeyFile,
+		},
 	})
 	if err != nil {
 		t.Fatal(err)

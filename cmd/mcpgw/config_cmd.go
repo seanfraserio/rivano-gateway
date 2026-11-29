@@ -5,9 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
-	"strings"
 
 	"github.com/seanfraserio/rivano-gateway/internal/config"
 	"github.com/seanfraserio/rivano-gateway/internal/netsec"
@@ -115,6 +113,12 @@ func resolveOptionalConfigPath(fs *flag.FlagSet, path string) (string, error) {
 // audit-sink, Redis, guardrail, and OTLP endpoints commonly embed a token or
 // password (s3://key:secret@, redis://:password@, https://user:token@).
 func maskSecrets(c *config.Config) {
+	redactURL := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		return netsec.RedactURL(s)
+	}
 	if c.SessionBindingKey != "" {
 		c.SessionBindingKey = "<redacted>"
 	}
@@ -127,87 +131,21 @@ func maskSecrets(c *config.Config) {
 		for k := range c.Audit.Sinks[i].Headers {
 			c.Audit.Sinks[i].Headers[k] = "<redacted>"
 		}
-		c.Audit.Sinks[i].URL = maskURLUserinfo(c.Audit.Sinks[i].URL)
+		c.Audit.Sinks[i].URL = redactURL(c.Audit.Sinks[i].URL)
 	}
 	for i := range c.Upstreams {
-		c.Upstreams[i].URL = maskURLUserinfo(c.Upstreams[i].URL)
+		c.Upstreams[i].URL = redactURL(c.Upstreams[i].URL)
 	}
-	c.RateLimitStore.URL = maskURLUserinfo(c.RateLimitStore.URL)
-	c.Auth.OAuth.JWKSURL = maskURLUserinfo(c.Auth.OAuth.JWKSURL)
+	c.RateLimitStore.URL = redactURL(c.RateLimitStore.URL)
+	c.Auth.OAuth.JWKSURL = redactURL(c.Auth.OAuth.JWKSURL)
 	for i := range c.Guardrails {
-		c.Guardrails[i].URL = maskURLUserinfo(c.Guardrails[i].URL)
+		c.Guardrails[i].URL = redactURL(c.Guardrails[i].URL)
 		for k := range c.Guardrails[i].Headers {
 			c.Guardrails[i].Headers[k] = "<redacted>"
 		}
 	}
-	c.Telemetry.Customer.Endpoint = maskURLUserinfo(c.Telemetry.Customer.Endpoint)
-	c.Telemetry.Operator.Endpoint = maskURLUserinfo(c.Telemetry.Operator.Endpoint)
-}
-
-// isSensitiveQueryParam delegates to netsec.IsSensitiveQueryParam so `config
-// show` redacts the same credential-bearing query keys (including hyphenated
-// variants like api-key, access-token, jwt, bearer, pass, pwd, sas) as runtime
-// URL sanitization.
-func isSensitiveQueryParam(name string) bool {
-	return netsec.IsSensitiveQueryParam(name)
-}
-
-// maskSensitiveQuery redacts the values of credential-bearing query parameters
-// while preserving parameter order, names, and every non-sensitive value. It
-// works on the raw query string so the rendered URL keeps its original
-// encoding.
-func maskSensitiveQuery(raw string) string {
-	if raw == "" {
-		return raw
-	}
-	parts := strings.Split(raw, "&")
-	changed := false
-	for i, part := range parts {
-		name, _, ok := strings.Cut(part, "=")
-		if !ok || name == "" {
-			continue
-		}
-		decoded, err := url.QueryUnescape(name)
-		if err != nil {
-			decoded = name
-		}
-		if !isSensitiveQueryParam(decoded) {
-			continue
-		}
-		parts[i] = name + "=redacted"
-		changed = true
-	}
-	if !changed {
-		return raw
-	}
-	return strings.Join(parts, "&")
-}
-
-// maskURLUserinfo strips user:password (or bare token) userinfo and redacts
-// credential-bearing query values from a URL, preserving scheme, host, path,
-// and non-sensitive query parameters so the output still shows where the
-// gateway connects. Credential-free values pass through unchanged.
-func maskURLUserinfo(raw string) string {
-	if raw == "" {
-		return raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	changed := false
-	if u.User != nil {
-		u.User = url.User("redacted")
-		changed = true
-	}
-	if masked := maskSensitiveQuery(u.RawQuery); masked != u.RawQuery {
-		u.RawQuery = masked
-		changed = true
-	}
-	if !changed {
-		return raw
-	}
-	return u.String()
+	c.Telemetry.Customer.Endpoint = redactURL(c.Telemetry.Customer.Endpoint)
+	c.Telemetry.Operator.Endpoint = redactURL(c.Telemetry.Operator.Endpoint)
 }
 
 const starterConfigYAML = `# Starter mcpgw configuration. Replace <…> values before using.

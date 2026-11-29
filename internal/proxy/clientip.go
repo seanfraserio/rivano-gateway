@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -37,6 +38,17 @@ func (s trustedProxySet) contains(addr netip.Addr) bool {
 	return false
 }
 
+func directPeerIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "unknown-client"
+}
+
 // rateLimitIdentity returns the effective client IP used by the pre-auth input
 // limiter and anonymous policy buckets. It walks a trusted proxy chain from
 // right to left and returns the first untrusted address, preventing a client
@@ -44,7 +56,7 @@ func (s trustedProxySet) contains(addr netip.Addr) bool {
 // X-Forwarded-For are each resolved independently; if both are present and
 // disagree, neither is trusted and the direct peer is returned.
 func (h *Handler) rateLimitIdentity(r *http.Request) string {
-	rawPeer := rateLimitIdentity(r)
+	rawPeer := directPeerIP(r)
 	peer, err := netip.ParseAddr(rawPeer)
 	if err != nil || !h.trustedProxies.contains(peer) {
 		return rawPeer
@@ -94,6 +106,11 @@ func (h *Handler) resolveForwardedChain(chain []netip.Addr) (addr netip.Addr, ok
 	return chain[0], true
 }
 
+// principalKey returns the effective namespaced principal used as the keying
+// primitive for policy rate-limiting and audit (SEP-2567). OAuth principals
+// arrive pre-namespaced from the verifier; API keys and the anonymous IP
+// fallback are namespaced here. Prefixes are owned by the gateway so caller
+// values can never collide across namespaces.
 func (h *Handler) principalKey(ai authInfo, r *http.Request) string {
 	switch {
 	case ai.principal != "":
@@ -185,39 +202,37 @@ func parseForwardedAddr(raw string) (netip.Addr, error) {
 		}
 		raw = unquoted
 	}
+	var (
+		addr netip.Addr
+		err  error
+	)
 	if strings.HasPrefix(raw, "[") {
 		if strings.HasSuffix(raw, "]") {
-			addr, err := netip.ParseAddr(raw[1 : len(raw)-1])
-			if err != nil {
-				return netip.Addr{}, err
-			}
-			if !addr.Is6() || addr.Zone() != "" {
-				return netip.Addr{}, errors.New("invalid bracketed IPv6 address")
-			}
-			return addr.Unmap(), nil
+			addr, err = netip.ParseAddr(raw[1 : len(raw)-1])
+		} else {
+			var addrPort netip.AddrPort
+			addrPort, err = netip.ParseAddrPort(raw)
+			addr = addrPort.Addr()
 		}
-		addrPort, err := netip.ParseAddrPort(raw)
 		if err != nil {
 			return netip.Addr{}, err
 		}
-		addr := addrPort.Addr()
-		if !addr.Is6() || addr.Zone() != "" {
+		if !addr.Is6() {
 			return netip.Addr{}, errors.New("invalid bracketed IPv6 address")
 		}
-		return addr.Unmap(), nil
-	}
-	if addr, err := netip.ParseAddr(raw); err == nil {
-		if addr.Zone() != "" {
-			return netip.Addr{}, errors.New("IPv6 zone ID not allowed")
+	} else {
+		addr, err = netip.ParseAddr(raw)
+		if err != nil {
+			var addrPort netip.AddrPort
+			addrPort, err = netip.ParseAddrPort(raw)
+			if err != nil {
+				return netip.Addr{}, err
+			}
+			addr = addrPort.Addr()
 		}
-		return addr.Unmap(), nil
 	}
-	addrPort, err := netip.ParseAddrPort(raw)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	if addrPort.Addr().Zone() != "" {
+	if addr.Zone() != "" {
 		return netip.Addr{}, errors.New("IPv6 zone ID not allowed")
 	}
-	return addrPort.Addr().Unmap(), nil
+	return addr.Unmap(), nil
 }

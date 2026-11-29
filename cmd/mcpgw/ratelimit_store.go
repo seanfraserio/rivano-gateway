@@ -2,12 +2,11 @@ package main
 
 import (
 	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/seanfraserio/rivano-gateway/internal/config"
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 	"github.com/seanfraserio/rivano-gateway/internal/ratelimit"
 )
 
@@ -29,17 +28,9 @@ func buildRateLimitStores(c config.RateLimitStoreConfig) (policyStore, inputStor
 	}
 	var tlsCfg *tls.Config
 	if c.TLS.Enabled || c.TLS.CAFile != "" {
-		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
-		if c.TLS.CAFile != "" {
-			pem, err := os.ReadFile(c.TLS.CAFile)
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("rate_limit_store.tls.ca_file: %w", err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(pem) {
-				return nil, nil, nil, fmt.Errorf("rate_limit_store.tls.ca_file: no certificates parsed")
-			}
-			tlsCfg.RootCAs = pool
+		tlsCfg, err = netsec.ClientTLSConfig(c.TLS.CAFile, "", "", false)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("rate_limit_store.tls.%w", err)
 		}
 	}
 	rs, err := ratelimit.NewRedisStore(ratelimit.RedisStoreOptions{

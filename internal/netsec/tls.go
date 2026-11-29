@@ -7,6 +7,26 @@ import (
 	"os"
 )
 
+// TLSOptions groups the outbound client TLS knobs shared across operator-
+// configured egresses (audit sinks, guardrail webhooks, doctor probes).
+type TLSOptions struct {
+	Enabled    bool
+	CAFile     string
+	CertFile   string
+	KeyFile    string
+	SkipVerify bool
+}
+
+// Configured reports whether any TLS knob is enabled or set.
+func (o TLSOptions) Configured() bool {
+	return o.Enabled || o.CAFile != "" || o.CertFile != "" || o.KeyFile != "" || o.SkipVerify
+}
+
+// ClientConfig builds a *tls.Config from these options.
+func (o TLSOptions) ClientConfig() (*tls.Config, error) {
+	return ClientTLSConfig(o.CAFile, o.CertFile, o.KeyFile, o.SkipVerify)
+}
+
 // ClientTLSConfig builds a *tls.Config for an outbound client from the TLS knobs
 // every operator-configured egress in the gateway exposes: audit sinks (Kafka,
 // webhook), guardrail webhooks, and the doctor probes that must behave exactly
