@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/seanfraserio/rivano-gateway/internal/config"
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 )
 
 func runHealthcheck(args []string) error {
@@ -85,7 +86,7 @@ func runHealthcheck(args []string) error {
 		transport.TLSClientConfig = tlsCfg
 	}
 
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: transport, CheckRedirect: netsec.RejectRedirect}
 	defer client.CloseIdleConnections()
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)

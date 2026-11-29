@@ -75,3 +75,40 @@ func TestStore_ConcurrentAllowSafe(t *testing.T) {
 		t.Fatalf("Len=%d after concurrent churn, want <= 64", got)
 	}
 }
+
+func TestStore_Phase2EvictsLeastRecentlyUsed(t *testing.T) {
+	const capacity = 10
+	s := NewStoreWithCap(capacity)
+
+	// Fill all 10 active (non-idle) buckets with a tiny refill rate so Phase 1
+	// cannot drop any of them.
+	for i := 0; i < capacity; i++ {
+		s.Allow("k-"+strconv.Itoa(i), 0.0001, 1)
+	}
+	// Promote k-0 to most-recently-used; k-1 is now least-recently-used.
+	s.Allow("k-0", 0.0001, 1)
+
+	// Inserting a new key triggers Phase 2 eviction down to 90% (9), then inserts k-new -> 10.
+	s.Allow("k-new", 0.0001, 1)
+
+	s.mu.Lock()
+	_, hasK0 := s.limiters["k-0"]
+	_, hasK1 := s.limiters["k-1"]
+	_, hasNew := s.limiters["k-new"]
+	listLen := s.lru.Len()
+	mapLen := len(s.limiters)
+	s.mu.Unlock()
+
+	if !hasK0 {
+		t.Fatal("most-recently-used key k-0 was evicted")
+	}
+	if hasK1 {
+		t.Fatal("least-recently-used key k-1 was not evicted")
+	}
+	if !hasNew {
+		t.Fatal("newly inserted key k-new missing")
+	}
+	if listLen != mapLen {
+		t.Fatalf("lru.Len()=%d != len(limiters)=%d", listLen, mapLen)
+	}
+}

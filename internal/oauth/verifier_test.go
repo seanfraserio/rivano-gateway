@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -469,4 +470,115 @@ func TestVerifier_ContextCancelStopsRefresh(t *testing.T) {
 	if after >= before {
 		t.Errorf("goroutine count did not decrease after cancel: before=%d after=%d", before, after)
 	}
+}
+
+func TestVerifier_RejectsOversizedJWKSResponse(t *testing.T) {
+	bigBody := `{"keys":[]}` + strings.Repeat(" ", maxJWKSBodyBytes+64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(bigBody))
+	}))
+	defer srv.Close()
+
+	_, err := NewVerifier(t.Context(), Config{
+		Issuer:   "https://idp.test",
+		Audience: "mcpgw",
+		JWKSURL:  srv.URL,
+	})
+	if err == nil {
+		t.Fatal("expected NewVerifier to reject oversized JWKS response")
+	}
+	if !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err=%v, want body limit error", err)
+	}
+}
+
+func TestVerifier_RejectsNonCompactJWS(t *testing.T) {
+	priv, _, srv := newTestJWKS(t)
+	v, err := NewVerifier(t.Context(), Config{
+		Issuer: "https://idp.test", Audience: "mcpgw", JWKSURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact := mintToken(t, priv, map[string]any{
+		"iss": "https://idp.test", "aud": "mcpgw", "sub": "user-42",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	parts := strings.Split(compact, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 compact parts, got %d", len(parts))
+	}
+	flattenedJSON := `{"protected":"` + parts[0] + `","payload":"` + parts[1] + `","signature":"` + parts[2] + `"}`
+	generalJSON := `{"payload":"` + parts[1] + `","signatures":[{"protected":"` + parts[0] + `","signature":"` + parts[2] + `"}]}`
+
+	for name, raw := range map[string]string{
+		"flattened JSON JWS": flattenedJSON,
+		"general JSON JWS":   generalJSON,
+		"JWE 5 segments":     "a.b.c.d.e",
+		"empty signature":    parts[0] + "." + parts[1] + ".",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := v.Verify(context.Background(), raw); !errors.Is(err, ErrInvalidToken) {
+				t.Fatalf("Verify(%s) err=%v, want ErrInvalidToken", name, err)
+			}
+		})
+	}
+}
+
+func TestVerifier_EmptyScopeFallsThroughToScp(t *testing.T) {
+	priv, _, srv := newTestJWKS(t)
+	v, err := NewVerifier(t.Context(), Config{
+		Issuer: "https://idp.test", Audience: "mcpgw", JWKSURL: srv.URL,
+		RequiredScopes: []string{"mcp:tools"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := mintToken(t, priv, map[string]any{
+		"iss":   "https://idp.test",
+		"aud":   "mcpgw",
+		"sub":   "user-42",
+		"exp":   time.Now().Add(time.Hour).Unix(),
+		"scope": "",
+		"scp":   []string{"mcp:read", "mcp:tools"},
+	})
+	id, err := v.Verify(context.Background(), tok)
+	if err != nil {
+		t.Fatalf("Verify failed when scope is empty and scp has required scope: %v", err)
+	}
+	if !id.HasScope("mcp:tools") || !id.HasScope("mcp:read") {
+		t.Fatalf("scopes=%v, want [mcp:read mcp:tools]", id.Scopes)
+	}
+}
+
+func TestVerifier_RefreshWindowUsesJWKSCacheTTL(t *testing.T) {
+	_, set, _ := newTestJWKS(t)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(set)
+	}))
+	defer srv.Close()
+
+	_, err := NewVerifier(t.Context(), Config{
+		Issuer:       "https://idp.test",
+		Audience:     "mcpgw",
+		JWKSURL:      srv.URL,
+		JWKSCacheTTL: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	// With WithRefreshWindow(1s), background refresh should run within ~2.5s
+	// (whereas httprc's 15m default would never re-fetch during this test).
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hits.Load() >= 2 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("JWKS hits=%d after 3s with JWKSCacheTTL=1s, want >= 2", hits.Load())
 }

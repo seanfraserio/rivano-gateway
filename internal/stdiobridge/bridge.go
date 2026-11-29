@@ -12,9 +12,12 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 )
 
-var httpClient = &http.Client{Timeout: 60 * time.Second}
+var httpClient = &http.Client{Timeout: 60 * time.Second, CheckRedirect: netsec.RejectRedirect}
 
 const maxResponseBytes = 16 * 1024 * 1024 // mirror proxy.maxRequestBodyBytes; bound upstream response memory
 
@@ -69,8 +72,9 @@ func parseRequest(line []byte) (info requestInfo, ok bool) {
 	info = requestInfo{method: probe.Method, isInitialize: probe.Method == "initialize"}
 	// An id on a line without a method is a client response to a server
 	// request; an HTTP failure must not be answered with a fabricated reply.
-	if probe.Method != "" && len(probe.ID) > 0 && string(probe.ID) != "null" {
-		info.id = probe.ID
+	trimmedID := bytes.TrimSpace(probe.ID)
+	if probe.Method != "" && len(trimmedID) > 0 && string(trimmedID) != "null" {
+		info.id = trimmedID
 	}
 	return info, true
 }
@@ -128,7 +132,7 @@ func Run(ctx context.Context, stdin io.Reader, stdout io.Writer, upstreamURL str
 func (b *bridge) roundTrip(ctx context.Context, info requestInfo, line []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.endpoint, bytes.NewReader(line))
 	if err != nil {
-		return err
+		return netsec.SanitizeURLError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", acceptHeader)
@@ -147,7 +151,7 @@ func (b *bridge) roundTrip(ctx context.Context, info requestInfo, line []byte) e
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("upstream: %w", err)
+		return fmt.Errorf("upstream: %w", netsec.SanitizeURLError(err))
 	}
 	defer resp.Body.Close()
 
@@ -198,10 +202,19 @@ func (b *bridge) writeParseError(message string) error {
 	return b.writeErrorObject(json.RawMessage("null"), codeParseError, message)
 }
 
-func (b *bridge) writeErrorObject(id json.RawMessage, code int, message string) error {
-	if len(message) > maxErrorDetailBytes {
-		message = message[:maxErrorDetailBytes] + "…"
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+func (b *bridge) writeErrorObject(id json.RawMessage, code int, message string) error {
+	message = truncateUTF8(message, maxErrorDetailBytes)
 	out, err := json.Marshal(struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`

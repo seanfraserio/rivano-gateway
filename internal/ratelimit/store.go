@@ -1,7 +1,7 @@
 package ratelimit
 
 import (
-	"sort"
+	"container/list"
 	"sync"
 	"time"
 
@@ -16,10 +16,11 @@ import (
 const defaultMaxEntries = 16384
 
 type entry struct {
+	key   string
 	lim   *rate.Limiter
 	rate  float64 // tokensPerSecond the limiter was last configured with
 	burst int     // burst the limiter was last configured with
-	seen  int64   // unix-nano of last access; used for oldest-first eviction
+	elem  *list.Element
 }
 
 // Store is the rate-limit backend abstraction. The default MemoryStore keeps
@@ -36,10 +37,11 @@ type Store interface {
 // bounded: when the map reaches maxEntries on insert, idle (fully refilled)
 // buckets are dropped first — recreating one later yields an identical fresh
 // bucket, so this is behaviorally free — and if that is not enough, the
-// oldest-touched buckets are evicted to enforce a hard memory ceiling.
+// least-recently-used buckets are evicted to enforce a hard memory ceiling.
 type MemoryStore struct {
 	mu         sync.Mutex
 	limiters   map[string]*entry
+	lru        *list.List // most-recently-used at front; least-recently-used at back
 	maxEntries int
 }
 
@@ -54,7 +56,11 @@ func NewStoreWithCap(maxEntries int) *MemoryStore {
 	if maxEntries <= 0 {
 		maxEntries = defaultMaxEntries
 	}
-	return &MemoryStore{limiters: map[string]*entry{}, maxEntries: maxEntries}
+	return &MemoryStore{
+		limiters:   map[string]*entry{},
+		lru:        list.New(),
+		maxEntries: maxEntries,
+	}
 }
 
 func (s *MemoryStore) Allow(key string, tokensPerSecond float64, burst int) bool {
@@ -66,24 +72,28 @@ func (s *MemoryStore) Allow(key string, tokensPerSecond float64, burst int) bool
 			s.evictLocked(now)
 		}
 		e = &entry{
+			key:   key,
 			lim:   rate.NewLimiter(rate.Limit(tokensPerSecond), burst),
 			rate:  tokensPerSecond,
 			burst: burst,
 		}
+		e.elem = s.lru.PushFront(e)
 		s.limiters[key] = e
-	} else if e.rate != tokensPerSecond || e.burst != burst {
-		// Policy limits for this key changed since the bucket was created (e.g. a
-		// rule's tokens_per_second/burst was edited, or a client moved tiers).
-		// Apply them to the live bucket. SetLimit/SetBurst preserve the current
-		// token count, so a tightened limit takes effect immediately without
-		// silently persisting the stale rate until eviction, and without handing
-		// out a fresh burst on every parameter change.
-		e.lim.SetLimit(rate.Limit(tokensPerSecond))
-		e.lim.SetBurst(burst)
-		e.rate = tokensPerSecond
-		e.burst = burst
+	} else {
+		if e.rate != tokensPerSecond || e.burst != burst {
+			// Policy limits for this key changed since the bucket was created (e.g. a
+			// rule's tokens_per_second/burst was edited, or a client moved tiers).
+			// Apply them to the live bucket. SetLimit/SetBurst preserve the current
+			// token count, so a tightened limit takes effect immediately without
+			// silently persisting the stale rate until eviction, and without handing
+			// out a fresh burst on every parameter change.
+			e.lim.SetLimit(rate.Limit(tokensPerSecond))
+			e.lim.SetBurst(burst)
+			e.rate = tokensPerSecond
+			e.burst = burst
+		}
+		s.lru.MoveToFront(e.elem)
 	}
-	e.seen = now.UnixNano()
 	lim := e.lim
 	s.mu.Unlock()
 	return lim.Allow()
@@ -103,6 +113,7 @@ func (s *MemoryStore) evictLocked(now time.Time) {
 	// starts full, so dropping these changes nothing behaviorally.
 	for k, e := range s.limiters {
 		if e.lim.TokensAt(now) >= float64(e.lim.Burst()) {
+			s.lru.Remove(e.elem)
 			delete(s.limiters, k)
 		}
 	}
@@ -110,19 +121,17 @@ func (s *MemoryStore) evictLocked(now time.Time) {
 		return
 	}
 	// Phase 2: every remaining bucket is actively rate-limiting (under load or
-	// attack). Enforce the hard ceiling by evicting the oldest-touched buckets
-	// down to 90% of cap so we don't re-evict on every subsequent insert.
-	type kv struct {
-		key  string
-		seen int64
-	}
-	all := make([]kv, 0, len(s.limiters))
-	for k, e := range s.limiters {
-		all = append(all, kv{k, e.seen})
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].seen < all[j].seen })
+	// attack). Enforce the hard ceiling by evicting the least-recently-used
+	// buckets from the back of the LRU list down to 90% of cap so we don't
+	// re-evict on every subsequent insert.
 	target := s.maxEntries * 9 / 10
-	for i := 0; i < len(all) && len(s.limiters) > target; i++ {
-		delete(s.limiters, all[i].key)
+	for len(s.limiters) > target {
+		oldest := s.lru.Back()
+		if oldest == nil {
+			break
+		}
+		e := oldest.Value.(*entry)
+		s.lru.Remove(oldest)
+		delete(s.limiters, e.key)
 	}
 }

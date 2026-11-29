@@ -341,7 +341,7 @@ func streamSSEWithPolicy(w http.ResponseWriter, resp *http.Response, o sseStream
 	// only resets it when WriteTimeout > 0), so clear it on every exit.
 	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 
-	var total, denied, redacted, stripped int
+	var total, controlTotal, denied, redacted, stripped int
 
 	// Idle watchdog: Scanner.Next blocks on Read with no deadline of its own,
 	// so enforcement works by closing the body from the side — the blocked
@@ -375,6 +375,15 @@ streamLoop:
 			// lives, so quiet gaps between frames never trip it.
 			armWriteDeadline(rc, o.writeStallTimeout)
 			if len(f.Data) == 0 {
+				controlTotal++
+				if controlTotal > frameLimit {
+					slog.Error("sse stream control frame limit exceeded", "frames", controlTotal, "limit", frameLimit, "principal", principal)
+					errKind = "sse_truncated"
+					if _, werr := w.Write(sseTruncatedEvent); werr == nil {
+						_ = flushWithDeadline(rc)
+					}
+					break streamLoop
+				}
 				if _, werr := w.Write(f.Raw); werr != nil {
 					errKind = "client_write_error"
 					break streamLoop
@@ -446,7 +455,10 @@ streamLoop:
 						frameStripped += count
 					}
 				}
-				if stripApp || dec.Action == "strip_app" {
+				frameDenied := dec.Action == "deny" ||
+					dec.Action == "rate_limit_blocked" ||
+					(dec.Action == "guardrail" && !(o.guardrails != nil && o.guardrails.FailOpen(dec.Guardrail)))
+				if !frameDenied && (stripApp || dec.Action == "strip_app") {
 					stripped += frameStripped
 					auditFrame("strip_app", stripRuleID, "", f.Envelope.Method, subID, frameStripped)
 				}

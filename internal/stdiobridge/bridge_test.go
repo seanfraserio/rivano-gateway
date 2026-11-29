@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestBridge_endToEnd(t *testing.T) {
@@ -651,5 +652,87 @@ func TestRun_SSEBareCRLineEndings(t *testing.T) {
 		`{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"
 	if out != want {
 		t.Errorf("out=%q want %q", out, want)
+	}
+}
+
+func TestRun_RejectsRedirectsAndSanitizesTransportError(t *testing.T) {
+	t.Run("rejects redirect", func(t *testing.T) {
+		hitTarget := false
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hitTarget = true
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+		}))
+		t.Cleanup(target.Close)
+
+		out, err := runBridge(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/mcp", http.StatusFound)
+		}, `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if hitTarget {
+			t.Fatal("stdiobridge followed HTTP redirect")
+		}
+		if !strings.Contains(out, `"code":-32603`) {
+			t.Errorf("out=%q, want synthesized JSON-RPC error", out)
+		}
+	})
+
+	t.Run("sanitizes credentials in transport error", func(t *testing.T) {
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		deadURL := dead.URL
+		dead.Close()
+
+		withCreds := strings.Replace(deadURL, "http://", "http://bob:secretpass@", 1) + "?token=secretquery"
+		var out bytes.Buffer
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := Run(ctx, bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), &out, withCreds); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		got := out.String()
+		for _, secret := range []string{"secretpass", "secretquery"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("secret %q leaked to stdio client: %q", secret, got)
+			}
+		}
+	})
+}
+
+func TestWriteErrorObject_UTF8SafeTruncation(t *testing.T) {
+	// Place a 3-byte rune ('€', 0xE2 0x82 0xAC) spanning byte index 299..301.
+	msg := strings.Repeat("a", maxErrorDetailBytes-1) + "€€€"
+	var out bytes.Buffer
+	b := &bridge{stdout: &out}
+	if err := b.writeErrorObject(json.RawMessage("1"), codeInternalError, msg); err != nil {
+		t.Fatalf("writeErrorObject: %v", err)
+	}
+	var env struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !utf8.ValidString(env.Error.Message) {
+		t.Fatalf("truncated message is not valid UTF-8: %q", env.Error.Message)
+	}
+	if strings.ContainsRune(env.Error.Message, utf8.RuneError) {
+		t.Fatalf("truncated message contains U+FFFD replacement rune: %q", env.Error.Message)
+	}
+	if !strings.HasSuffix(env.Error.Message, "…") {
+		t.Fatalf("truncated message missing ellipsis: %q", env.Error.Message)
+	}
+}
+
+func TestParseRequest_TrimsNullIDWhitespace(t *testing.T) {
+	info, ok := parseRequest([]byte(`{"jsonrpc":"2.0","id":  null  ,"method":"ping"}`))
+	if !ok {
+		t.Fatal("parseRequest returned !ok for valid JSON")
+	}
+	if info.id != nil {
+		t.Errorf("info.id = %q, want nil for whitespace-padded null id", string(info.id))
 	}
 }

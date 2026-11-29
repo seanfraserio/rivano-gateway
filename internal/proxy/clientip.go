@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -24,7 +25,10 @@ func newTrustedProxySet(cidrs []string) trustedProxySet {
 }
 
 func (s trustedProxySet) contains(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
 	for _, prefix := range s {
 		if prefix.Contains(addr) {
 			return true
@@ -40,10 +44,12 @@ func (s trustedProxySet) contains(addr netip.Addr) bool {
 // X-Forwarded-For are each resolved independently; if both are present and
 // disagree, neither is trusted and the direct peer is returned.
 func (h *Handler) rateLimitIdentity(r *http.Request) string {
-	peer, err := parseForwardedAddr(rateLimitIdentity(r))
+	rawPeer := rateLimitIdentity(r)
+	peer, err := netip.ParseAddr(rawPeer)
 	if err != nil || !h.trustedProxies.contains(peer) {
-		return rateLimitIdentity(r)
+		return rawPeer
 	}
+	peer = peer.Unmap().WithZone("")
 
 	// Resolve each forwarding header independently. A proxy that only appends
 	// X-Forwarded-For passes a client-forged Forwarded header through (and vice
@@ -68,12 +74,17 @@ func (h *Handler) rateLimitIdentity(r *http.Request) string {
 }
 
 // resolveForwardedChain walks a trusted proxy chain from right to left and
-// returns the first untrusted address. ok is false for an empty chain.
+// returns the first untrusted address. An invalid sentinel (unparseable hop)
+// terminates traversal and returns ok=false so the caller fails closed to the
+// direct peer. ok is also false for an empty chain.
 func (h *Handler) resolveForwardedChain(chain []netip.Addr) (addr netip.Addr, ok bool) {
 	if len(chain) == 0 {
 		return netip.Addr{}, false
 	}
 	for i := len(chain) - 1; i >= 0; i-- {
+		if !chain[i].IsValid() {
+			return netip.Addr{}, false
+		}
 		if !h.trustedProxies.contains(chain[i]) {
 			return chain[i], true
 		}
@@ -97,14 +108,16 @@ func (h *Handler) principalKey(ai authInfo, r *http.Request) string {
 func parseForwardedHeader(values []string) []netip.Addr {
 	var out []netip.Addr
 	for _, value := range values {
-		for _, element := range strings.Split(value, ",") {
-			for _, parameter := range strings.Split(element, ";") {
+		for _, element := range splitQuoted(value, ',') {
+			for _, parameter := range splitQuoted(element, ';') {
 				key, raw, ok := strings.Cut(parameter, "=")
 				if !ok || !strings.EqualFold(strings.TrimSpace(key), "for") {
 					continue
 				}
 				addr, err := parseForwardedAddr(raw)
-				if err == nil {
+				if err != nil {
+					out = append(out, netip.Addr{})
+				} else {
 					out = append(out, addr)
 				}
 				break
@@ -119,30 +132,92 @@ func parseXForwardedFor(values []string) []netip.Addr {
 	for _, value := range values {
 		for _, raw := range strings.Split(value, ",") {
 			addr, err := parseForwardedAddr(raw)
-			if err == nil {
-				out = append(out, addr)
+			if err != nil {
+				out = append(out, netip.Addr{})
+				continue
 			}
+			out = append(out, addr)
 		}
 	}
 	return out
 }
 
+// splitQuoted splits s on sep outside double-quoted strings, respecting
+// backslash escapes inside quotes (RFC 7230 §3.2.6 quoted-pair).
+func splitQuoted(s string, sep byte) []string {
+	var parts []string
+	start := 0
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuotes = true
+		case sep:
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
 func parseForwardedAddr(raw string) (netip.Addr, error) {
 	raw = strings.TrimSpace(raw)
-	if unquoted, err := strconv.Unquote(raw); err == nil {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		unquoted, err := strconv.Unquote(raw)
+		if err != nil {
+			return netip.Addr{}, err
+		}
 		raw = unquoted
 	}
 	if strings.HasPrefix(raw, "[") {
-		if end := strings.IndexByte(raw, ']'); end >= 0 {
-			raw = raw[1:end]
+		if strings.HasSuffix(raw, "]") {
+			addr, err := netip.ParseAddr(raw[1 : len(raw)-1])
+			if err != nil {
+				return netip.Addr{}, err
+			}
+			if !addr.Is6() || addr.Zone() != "" {
+				return netip.Addr{}, errors.New("invalid bracketed IPv6 address")
+			}
+			return addr.Unmap(), nil
 		}
+		addrPort, err := netip.ParseAddrPort(raw)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		addr := addrPort.Addr()
+		if !addr.Is6() || addr.Zone() != "" {
+			return netip.Addr{}, errors.New("invalid bracketed IPv6 address")
+		}
+		return addr.Unmap(), nil
 	}
 	if addr, err := netip.ParseAddr(raw); err == nil {
+		if addr.Zone() != "" {
+			return netip.Addr{}, errors.New("IPv6 zone ID not allowed")
+		}
 		return addr.Unmap(), nil
 	}
 	addrPort, err := netip.ParseAddrPort(raw)
 	if err != nil {
 		return netip.Addr{}, err
+	}
+	if addrPort.Addr().Zone() != "" {
+		return netip.Addr{}, errors.New("IPv6 zone ID not allowed")
 	}
 	return addrPort.Addr().Unmap(), nil
 }

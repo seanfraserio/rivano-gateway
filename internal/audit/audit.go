@@ -158,6 +158,9 @@ func (l *Logger) Write(e Entry) {
 	b = append(b, '\n')
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return
+	}
 	_, writeErr := l.f.Write(b)
 	if writeErr != nil {
 		slog.Error("audit write", "err", writeErr, "path", l.path)
@@ -368,7 +371,12 @@ func gzipFile(path string) {
 		slog.Error("audit gzip create", "err", err)
 		return
 	}
-	defer out.Close()
+	outClosed := false
+	defer func() {
+		if !outClosed {
+			_ = out.Close()
+		}
+	}()
 	// O_TRUNC keeps an existing archive's mode; force 0600 in case a previous
 	// run or a packaging step created it world-readable. A failure is logged:
 	// the plain rotated file is still on disk until the gzip completes, so
@@ -383,6 +391,11 @@ func gzipFile(path string) {
 	}
 	if err := gw.Close(); err != nil {
 		slog.Error("audit gzip close", "err", err)
+		return
+	}
+	outClosed = true
+	if err := out.Close(); err != nil {
+		slog.Error("audit gzip output close", "err", err)
 		return
 	}
 	if err := os.Remove(path); err != nil {

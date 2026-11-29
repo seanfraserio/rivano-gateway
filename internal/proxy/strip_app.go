@@ -77,18 +77,22 @@ func isUIBlock(block json.RawMessage) bool {
 	var b struct {
 		Type     string          `json:"type"`
 		MimeType string          `json:"mimeType"`
+		URI      string          `json:"uri"`
 		Resource json.RawMessage `json:"resource"`
 	}
 	if err := json.Unmarshal(block, &b); err != nil {
-		return false
+		return true
 	}
-	if err := mcp.CheckUniqueKeys(block, "type", "mimeType", "resource"); err != nil {
+	if err := mcp.CheckUniqueKeys(block, "type", "mimeType", "uri", "resource"); err != nil {
 		return true
 	}
 	if b.Type == "ui" {
 		return true
 	}
 	if isUIMimeType(b.MimeType) {
+		return true
+	}
+	if b.Type == "resource_link" && hasUIScheme(b.URI) {
 		return true
 	}
 	// Embedded-resource form: {"type":"resource","resource":{uri,mimeType,...}}.

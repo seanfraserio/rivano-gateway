@@ -223,7 +223,8 @@ func (e *Engine) firstMatch(env *mcp.Envelope, direction string, identity *Ident
 // envelope whose body failed ParseResponse has a nil Response and also stays
 // fail-closed.
 func (e *Engine) deniesByDefault(env *mcp.Envelope, direction string) bool {
-	return e.defaultAction == "deny" && !isHandshakeMethod(env.Method) &&
+	return e.defaultAction == "deny" &&
+		!(direction == "client_to_server" && isHandshakeMethod(env.Method)) &&
 		!(direction == "server_to_client" && env.Response != nil)
 }
 
@@ -367,6 +368,13 @@ func (m compiledMatcher) matchesTool(tool string) bool {
 		}
 	}
 	return true
+}
+
+// MatchGlob reports whether s matches pattern using the policy engine's glob
+// semantics (where '*' and '?' match '/'). Invalid patterns return false.
+func MatchGlob(pattern, s string) bool {
+	ok, err := matchGlob(pattern, s)
+	return err == nil && ok
 }
 
 // matchGlob reports whether name matches a shell-like glob pattern ('*', '?',

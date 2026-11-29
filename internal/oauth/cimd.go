@@ -192,6 +192,12 @@ func (c *CIMDFetcher) Fetch(ctx context.Context, rawURL string) (ClientMetadata,
 	if err != nil || parsed.Host == "" {
 		return ClientMetadata{}, fmt.Errorf("cimd: invalid url %q", rawURL)
 	}
+	if parsed.User != nil {
+		return ClientMetadata{}, fmt.Errorf("cimd: url must not contain userinfo")
+	}
+	if parsed.Fragment != "" || strings.Contains(rawURL, "#") {
+		return ClientMetadata{}, fmt.Errorf("cimd: url must not contain fragment")
+	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "https" && !(c.cfg.AllowPrivateTargets && scheme == "http") {
 		return ClientMetadata{}, fmt.Errorf("cimd: unsupported scheme %q (want https)", parsed.Scheme)

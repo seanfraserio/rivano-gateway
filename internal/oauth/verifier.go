@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -73,6 +74,40 @@ type Verifier struct {
 	keyset jwk.Set
 }
 
+const maxJWKSBodyBytes = 1 << 20 // 1 MiB
+
+// limitedReadCloser bounds response-body reads so a malicious or broken JWKS
+// server cannot trigger unbounded memory allocation via io.ReadAll.
+type limitedReadCloser struct {
+	rc        io.ReadCloser
+	remaining int64
+	limit     int64
+}
+
+func (l *limitedReadCloser) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		var one [1]byte
+		n, err := l.rc.Read(one[:])
+		if n > 0 {
+			return 0, fmt.Errorf("oauth: jwks response body exceeds %d byte limit", l.limit)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.rc.Read(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
+func (l *limitedReadCloser) Close() error {
+	return l.rc.Close()
+}
+
 // The JWKS cache's HTTPClient interface exposes Get without a context. Its
 // fetch worker otherwise uses http.DefaultClient.Get, which can outlive a
 // cancelled staging attempt or retired runtime. Bind the actual network fetch
@@ -87,7 +122,18 @@ func (c jwksHTTPClient) Get(url string) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.client.Do(req)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Body != nil {
+		resp.Body = &limitedReadCloser{
+			rc:        resp.Body,
+			remaining: maxJWKSBodyBytes,
+			limit:     maxJWKSBodyBytes,
+		}
+	}
+	return resp, nil
 }
 
 // NewVerifier primes the JWKS cache with one synchronous fetch so the first
@@ -118,7 +164,11 @@ func NewVerifier(ctx context.Context, cfg Config) (*Verifier, error) {
 	if cfg.GroupsClaim == "" {
 		cfg.GroupsClaim = "groups"
 	}
-	c := jwk.NewCache(ctx)
+	refreshWindow := cfg.JWKSCacheTTL
+	if refreshWindow < time.Second {
+		refreshWindow = time.Second
+	}
+	c := jwk.NewCache(ctx, jwk.WithRefreshWindow(refreshWindow))
 	client := jwksHTTPClient{ctx: ctx, client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: netsec.RejectRedirect}}
 	if err := c.Register(cfg.JWKSURL, jwk.WithMinRefreshInterval(cfg.JWKSCacheTTL), jwk.WithHTTPClient(client)); err != nil {
 		return nil, fmt.Errorf("oauth: register jwks: %w", err)
@@ -162,11 +212,40 @@ func tokenTypeAllowed(typ string) bool {
 	}
 }
 
+func isBase64URL(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return len(s) > 0
+}
+
+func isCompactJWS(raw string) bool {
+	if strings.Count(raw, ".") != 2 {
+		return false
+	}
+	p1, rest, ok := strings.Cut(raw, ".")
+	if !ok {
+		return false
+	}
+	p2, p3, ok := strings.Cut(rest, ".")
+	if !ok {
+		return false
+	}
+	return isBase64URL(p1) && isBase64URL(p2) && isBase64URL(p3)
+}
+
 // validateTokenProfile enforces the JOSE-header half of the token profile:
-// an asymmetric signature algorithm and an acceptable `typ`. It runs on the
-// raw compact serialization before signature verification, so a rejected
-// profile costs no keyset work.
+// compact JWS serialization, an asymmetric signature algorithm, and an
+// acceptable `typ`. It runs on the raw compact serialization before signature
+// verification, so a rejected profile costs no keyset work.
 func validateTokenProfile(raw string) error {
+	if !isCompactJWS(raw) {
+		return fmt.Errorf("token must be a compact JWS")
+	}
 	msg, err := jws.Parse([]byte(raw))
 	if err != nil {
 		return fmt.Errorf("parse jws: %w", err)
@@ -270,7 +349,9 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Identity, error) {
 func extractScopes(tok jwt.Token) []string {
 	if v, ok := tok.Get("scope"); ok {
 		if s, ok := v.(string); ok {
-			return strings.Fields(s)
+			if scopes := strings.Fields(s); len(scopes) > 0 {
+				return scopes
+			}
 		}
 	}
 	if v, ok := tok.Get("scp"); ok {

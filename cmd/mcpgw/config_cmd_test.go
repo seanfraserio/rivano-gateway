@@ -281,3 +281,47 @@ func TestMaskSensitiveQuery_PreservesNonSensitiveAndEncoding(t *testing.T) {
 		}
 	}
 }
+
+func TestMaskSensitiveQuery_HyphenatedAndAdditionalKeys(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"api-key=secret1&region=us", "api-key=redacted&region=us"},
+		{"access-token=secret2", "access-token=redacted"},
+		{"jwt=secret3&bearer=secret4", "jwt=redacted&bearer=redacted"},
+		{"pass=secret5&pwd=secret6&sas=secret7", "pass=redacted&pwd=redacted&sas=redacted"},
+	}
+	for _, tc := range cases {
+		if got := maskSensitiveQuery(tc.in); got != tc.want {
+			t.Errorf("maskSensitiveQuery(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestConfigInit_LoopbackDefaultAndRejectsSymlink(t *testing.T) {
+	out := captureStdout(t, func() {
+		if code := rootCommand().dispatch([]string{"config", "init"}); code != exitOK {
+			t.Fatalf("expected exitOK, got %d", code)
+		}
+	})
+	if !strings.Contains(out, `listen: "127.0.0.1:7332"`) {
+		t.Fatalf("starter config should bind loopback by default, got:\n%s", out)
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "nonexistent-target.yaml")
+	link := filepath.Join(dir, "link.yaml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	stderr := captureStderr(t, func() {
+		code := rootCommand().dispatch([]string{"config", "init", "--out=" + link})
+		if code != exitUsage {
+			t.Fatalf("expected exitUsage when --out is a dangling symlink, got %d", code)
+		}
+	})
+	if !strings.Contains(stderr, "refusing to overwrite") {
+		t.Fatalf("expected refuse-overwrite error for symlink, got: %s", stderr)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("symlink target should not have been created: err=%v", err)
+	}
+}

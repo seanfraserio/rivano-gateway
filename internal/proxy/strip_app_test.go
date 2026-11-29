@@ -219,3 +219,32 @@ func TestStripUIBlocks_FailClosedOnAmbiguousResourceKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestStripUIBlocks_ResourceLinkAndMalformedBlockFailClosed(t *testing.T) {
+	cases := map[string]string{
+		"resource_link ui scheme":    `{"type":"resource_link","uri":"ui://widget/1","name":"w"}`,
+		"resource_link upper scheme": `{"type":"resource_link","uri":"UI://panel"}`,
+		"resource_link aliased URI":  `{"type":"resource_link","uri":"https://safe","URI":"ui://panel"}`,
+		"malformed non-object block": `"not-an-object"`,
+		"malformed non-string uri":   `{"type":"resource_link","uri":123}`,
+		"malformed non-string type":  `{"type":123}`,
+	}
+	for name, block := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"keep"},` + block + `]}}`)
+			out, n := stripUIBlocks(body)
+			if n != 1 {
+				t.Fatalf("stripped=%d, want 1; out=%s", n, out)
+			}
+			if !strings.Contains(string(out), `"text":"keep"`) {
+				t.Fatalf("text block missing: %s", out)
+			}
+		})
+	}
+
+	safe := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"resource_link","uri":"https://example.com/doc","mimeType":"text/plain"}]}}`)
+	out, n := stripUIBlocks(safe)
+	if n != 0 || string(out) != string(safe) {
+		t.Fatalf("safe resource_link stripped: n=%d out=%s", n, out)
+	}
+}

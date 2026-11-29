@@ -131,6 +131,29 @@ func TestBuildTLSConfig_LoadsClientCertAndCA(t *testing.T) {
 	}
 }
 
+func TestBuildTransport_EnablesTLSWhenAnyTLSFieldIsSet(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile, caFile := writeTestCertFiles(t, dir)
+
+	cases := map[string]KafkaConfig{
+		"ca_file only":     {CAFile: caFile},
+		"cert+key only":    {CertFile: certFile, KeyFile: keyFile},
+		"skip_verify only": {TLSSkipVerify: true},
+		"tls_enabled":      {TLSEnabled: true},
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			tr, err := buildTransport(cfg)
+			if err != nil {
+				t.Fatalf("buildTransport: %v", err)
+			}
+			if tr.TLS == nil {
+				t.Fatalf("Transport.TLS=nil for %s, want TLS enabled", name)
+			}
+		})
+	}
+}
+
 func TestBuildSASLMechanism(t *testing.T) {
 	for _, mechanism := range []string{"plain", "scram-sha-256", "scram-sha-512"} {
 		t.Run(mechanism, func(t *testing.T) {

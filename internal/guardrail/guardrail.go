@@ -133,6 +133,7 @@ type breaker struct {
 	now       func() time.Time
 
 	mu           sync.Mutex
+	generation   uint64 // incremented on every state transition (closed↔open↔half-open)
 	consecutive  int
 	openedAtNs   int64 // 0 = closed
 	probing      bool  // a half-open probe is in flight
@@ -148,43 +149,55 @@ func newBreaker(cfg config.GuardrailEndpoint) *breaker {
 	}
 }
 
-// allow reports whether this call may reach the endpoint. When it returns true
-// from the half-open state it has claimed the single probe slot, so every
-// caller MUST follow with exactly one record* call.
-func (b *breaker) allow() bool {
+// allow reports whether this call may reach the endpoint, along with the
+// breaker generation and whether this call claimed the half-open probe slot.
+// Every caller that receives allowed=true MUST follow with exactly one record*
+// call passing the returned (gen, isProbe) pair.
+func (b *breaker) allow() (allowed bool, gen uint64, isProbe bool) {
 	if b.threshold <= 0 {
-		return true
+		return true, 0, false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.openedAtNs == 0 {
-		return true
+		return true, b.generation, false
 	}
 	if b.now().UnixNano()-b.openedAtNs < int64(b.openFor) {
-		return false
+		return false, 0, false
 	}
 	// Half-open: admit one probe. Concurrent callers keep short-circuiting
 	// until it resolves, so a sick endpoint sees one request, not a herd.
 	if b.probing {
-		return false
+		return false, 0, false
 	}
 	b.probing = true
-	return true
+	b.generation++
+	return true, b.generation, true
 }
 
-// recordSuccess closes the breaker and clears the failure run.
-func (b *breaker) recordSuccess() {
+// recordSuccess closes the breaker and clears the failure run. Stale calls
+// from an earlier generation (started before a state transition) are ignored.
+func (b *breaker) recordSuccess(gen uint64, isProbe bool) {
 	if b.threshold <= 0 {
 		return
 	}
 	b.mu.Lock()
+	if gen != b.generation {
+		b.mu.Unlock()
+		return
+	}
 	recovered := b.openedAtNs != 0
 	b.consecutive = 0
 	b.openedAtNs = 0
-	b.probing = false
+	if isProbe {
+		b.probing = false
+	}
 	// Clear the log throttle with the state: the next trip is a fresh
 	// transition and must always produce a line, however soon it follows.
 	b.loggedOpenNs = 0
+	if recovered {
+		b.generation++
+	}
 	b.mu.Unlock()
 	if recovered {
 		slog.Info("guardrail endpoint recovered; circuit breaker closed", "guardrail", b.name)
@@ -192,18 +205,26 @@ func (b *breaker) recordSuccess() {
 }
 
 // recordFailure counts a callout failure, opening the breaker at the threshold
-// and re-opening for a fresh window when a half-open probe fails.
-func (b *breaker) recordFailure(err error) {
+// and re-opening for a fresh window when a half-open probe fails. Stale calls
+// from an earlier generation are ignored.
+func (b *breaker) recordFailure(gen uint64, isProbe bool, err error) {
 	if b.threshold <= 0 {
 		return
 	}
 	now := b.now().UnixNano()
 	b.mu.Lock()
-	b.probing = false
+	if gen != b.generation {
+		b.mu.Unlock()
+		return
+	}
+	if isProbe {
+		b.probing = false
+	}
 	b.consecutive++
 	opened := b.openedAtNs != 0
 	if opened || b.consecutive >= b.threshold {
 		b.openedAtNs = now
+		b.generation++
 	}
 	// Log the trip, then at most once per open window while it stays open, so a
 	// long outage does not flood the log with one line per short-circuit.
@@ -223,13 +244,17 @@ func (b *breaker) recordFailure(err error) {
 // recordAbandoned releases a claimed probe slot without counting the call
 // against the endpoint. Used when the caller's context ended (client
 // disconnect, shutdown) — that says nothing about endpoint health, and counting
-// it would let a burst of client cancellations trip a healthy guardrail.
-func (b *breaker) recordAbandoned() {
+// it would let a burst of client cancellations trip a healthy guardrail. Only
+// the active half-open probe may release b.probing.
+func (b *breaker) recordAbandoned(gen uint64, isProbe bool) {
 	if b.threshold <= 0 {
 		return
 	}
 	b.mu.Lock()
-	b.probing = false
+	if isProbe && gen == b.generation {
+		b.probing = false
+		b.generation++
+	}
 	b.mu.Unlock()
 }
 
@@ -300,17 +325,18 @@ func (r *Registry) Check(ctx context.Context, name string, req Request) (Verdict
 	if err != nil {
 		return Verdict{}, ep.cfg, fmt.Errorf("guardrail %q: marshal request: %w", name, err)
 	}
-	if !ep.breaker.allow() {
+	allowed, gen, isProbe := ep.breaker.allow()
+	if !allowed {
 		return Verdict{}, ep.cfg, fmt.Errorf("guardrail %q: %w", name, ErrBreakerOpen)
 	}
 	v, err := ep.call(ctx, name, payload)
 	switch {
 	case err == nil:
-		ep.breaker.recordSuccess()
+		ep.breaker.recordSuccess(gen, isProbe)
 	case ctx.Err() != nil:
-		ep.breaker.recordAbandoned()
+		ep.breaker.recordAbandoned(gen, isProbe)
 	default:
-		ep.breaker.recordFailure(err)
+		ep.breaker.recordFailure(gen, isProbe, err)
 	}
 	return v, ep.cfg, err
 }

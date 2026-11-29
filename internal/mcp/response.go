@@ -96,7 +96,7 @@ func ParseResponse(body []byte) (*Response, error) {
 			return nil, fmt.Errorf("content: %w", err)
 		}
 		for _, block := range blocks {
-			blockFields, err := protocolObject(block, "type", "mimeType", "text", "data", "resource", "annotations", "_meta")
+			blockFields, err := protocolObject(block, "type", "mimeType", "text", "data", "resource", "uri", "annotations", "_meta")
 			if err != nil {
 				return nil, fmt.Errorf("content block: %w", err)
 			}

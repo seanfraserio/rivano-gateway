@@ -19,12 +19,14 @@ import (
 // best-effort — a miss falls back to default_upstream, which is exactly the
 // pre-affinity behavior, so eviction is never worse than not having the map.
 type taskAffinity struct {
-	mu       sync.Mutex
-	capacity int
-	ttl      time.Duration
-	now      func() time.Time
-	entries  map[affinityKey]*list.Element
-	order    *list.List // front = most recently used
+	mu              sync.Mutex
+	capacity        int
+	maxPerPrincipal int
+	ttl             time.Duration
+	now             func() time.Time
+	entries         map[affinityKey]*list.Element
+	order           *list.List // front = most recently used
+	perPrincipal    map[string]int
 }
 
 type affinityKey struct {
@@ -41,13 +43,50 @@ type affinityEntry struct {
 // newTaskAffinity returns a map bounded to capacity entries with the given
 // TTL. now is injectable for tests; pass time.Now in production.
 func newTaskAffinity(capacity int, ttl time.Duration, now func() time.Time) *taskAffinity {
-	return &taskAffinity{
-		capacity: capacity,
-		ttl:      ttl,
-		now:      now,
-		entries:  make(map[affinityKey]*list.Element, capacity),
-		order:    list.New(),
+	maxPerPrincipal := capacity
+	if capacity >= 4 {
+		maxPerPrincipal = capacity / 4
 	}
+	return &taskAffinity{
+		capacity:        capacity,
+		maxPerPrincipal: maxPerPrincipal,
+		ttl:             ttl,
+		now:             now,
+		entries:         make(map[affinityKey]*list.Element, capacity),
+		order:           list.New(),
+		perPrincipal:    make(map[string]int),
+	}
+}
+
+func (a *taskAffinity) removeLocked(el *list.Element) {
+	a.order.Remove(el)
+	e := el.Value.(*affinityEntry)
+	delete(a.entries, e.key)
+	if n := a.perPrincipal[e.key.principal] - 1; n <= 0 {
+		delete(a.perPrincipal, e.key.principal)
+	} else {
+		a.perPrincipal[e.key.principal] = n
+	}
+}
+
+func (a *taskAffinity) purgeExpiredLocked(now time.Time) {
+	for el := a.order.Back(); el != nil; {
+		prev := el.Prev()
+		if now.After(el.Value.(*affinityEntry).expires) {
+			a.removeLocked(el)
+		}
+		el = prev
+	}
+}
+
+func (a *taskAffinity) evictOldestForPrincipalLocked(principal string) bool {
+	for el := a.order.Back(); el != nil; el = el.Prev() {
+		if el.Value.(*affinityEntry).key.principal == principal {
+			a.removeLocked(el)
+			return true
+		}
+	}
+	return false
 }
 
 // Put records (principal, taskID) → upstream, refreshing the TTL and recency
@@ -58,29 +97,39 @@ func newTaskAffinity(capacity int, ttl time.Duration, now func() time.Time) *tas
 func (a *taskAffinity) Put(principal, taskID, upstream string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := a.now()
 	key := affinityKey{principal: principal, taskID: taskID}
 	if el, ok := a.entries[key]; ok {
 		e := el.Value.(*affinityEntry)
-		if e.upstream != upstream && !a.now().After(e.expires) {
+		if e.upstream != upstream && !now.After(e.expires) {
 			return false
 		}
 		e.upstream = upstream
-		e.expires = a.now().Add(a.ttl)
+		e.expires = now.Add(a.ttl)
 		a.order.MoveToFront(el)
 		return true
 	}
-	if a.order.Len() >= a.capacity {
-		oldest := a.order.Back()
-		if oldest != nil {
-			a.order.Remove(oldest)
-			delete(a.entries, oldest.Value.(*affinityEntry).key)
+	if a.order.Len() >= a.capacity || a.perPrincipal[principal] >= a.maxPerPrincipal {
+		a.purgeExpiredLocked(now)
+	}
+	for a.perPrincipal[principal] >= a.maxPerPrincipal {
+		if !a.evictOldestForPrincipalLocked(principal) {
+			break
 		}
+	}
+	for a.order.Len() >= a.capacity {
+		oldest := a.order.Back()
+		if oldest == nil {
+			break
+		}
+		a.removeLocked(oldest)
 	}
 	a.entries[key] = a.order.PushFront(&affinityEntry{
 		key:      key,
 		upstream: upstream,
-		expires:  a.now().Add(a.ttl),
+		expires:  now.Add(a.ttl),
 	})
+	a.perPrincipal[principal]++
 	return true
 }
 
@@ -96,8 +145,7 @@ func (a *taskAffinity) Get(principal, taskID string) (string, bool) {
 	}
 	e := el.Value.(*affinityEntry)
 	if a.now().After(e.expires) {
-		a.order.Remove(el)
-		delete(a.entries, key)
+		a.removeLocked(el)
 		return "", false
 	}
 	a.order.MoveToFront(el)

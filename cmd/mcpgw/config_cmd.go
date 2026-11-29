@@ -1,13 +1,16 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
 
 	"github.com/seanfraserio/rivano-gateway/internal/config"
+	"github.com/seanfraserio/rivano-gateway/internal/netsec"
 	"gopkg.in/yaml.v3"
 )
 
@@ -141,44 +144,12 @@ func maskSecrets(c *config.Config) {
 	c.Telemetry.Operator.Endpoint = maskURLUserinfo(c.Telemetry.Operator.Endpoint)
 }
 
-// sensitiveQueryParams names URL query keys whose value is a credential
-// (webhook tokens, signed-URL signatures, API keys). `config show` redacts the
-// value but keeps the key so the operator can still see what was configured.
-// Suffixed forms ("x_custom_token") are caught by isSensitiveQueryParam.
-var sensitiveQueryParams = map[string]bool{
-	"access_token":     true,
-	"token":            true,
-	"id_token":         true,
-	"refresh_token":    true,
-	"api_key":          true,
-	"apikey":           true,
-	"key":              true,
-	"secret":           true,
-	"client_secret":    true,
-	"password":         true,
-	"passwd":           true,
-	"sig":              true,
-	"signature":        true,
-	"auth":             true,
-	"authorization":    true,
-	"credential":       true,
-	"credentials":      true,
-	"x-amz-credential": true,
-	"x-amz-signature":  true,
-	"x-goog-signature": true,
-}
-
+// isSensitiveQueryParam delegates to netsec.IsSensitiveQueryParam so `config
+// show` redacts the same credential-bearing query keys (including hyphenated
+// variants like api-key, access-token, jwt, bearer, pass, pwd, sas) as runtime
+// URL sanitization.
 func isSensitiveQueryParam(name string) bool {
-	n := strings.ToLower(strings.TrimSpace(name))
-	if sensitiveQueryParams[n] {
-		return true
-	}
-	for _, suffix := range []string{"_token", "_secret", "_password", "_key", "_sig", "_signature"} {
-		if strings.HasSuffix(n, suffix) {
-			return true
-		}
-	}
-	return false
+	return netsec.IsSensitiveQueryParam(name)
 }
 
 // maskSensitiveQuery redacts the values of credential-bearing query parameters
@@ -244,7 +215,7 @@ const starterConfigYAML = `# Starter mcpgw configuration. Replace <…> values b
 # Run 'mcpgw config validate --config=mcpgw.yaml' to check for errors,
 # then 'mcpgw doctor --config=mcpgw.yaml' for a full preflight.
 
-listen: ":7332"
+listen: "127.0.0.1:7332"
 
 
 
@@ -298,15 +269,23 @@ func runConfigInit(args []string) int {
 		}
 		return exitOK
 	}
-	// Refuse to clobber an existing file — operators almost always mean
-	// "give me a new file" with `config init`.
-	if _, err := os.Stat(*out); err == nil {
-		return reportErr("config init", errUsage("refusing to overwrite existing file %q (delete it first or pass --out=-)", *out))
+	// Refuse to clobber an existing file (or follow a pre-existing symlink)
+	// using atomic O_CREATE|O_EXCL — operators almost always mean "give me a
+	// new file" with `config init`. 0o600 tightens perms by default to match
+	// audit path conventions used elsewhere in the project.
+	f, err := os.OpenFile(*out, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600) // #nosec G304 -- operator-provided output path.
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return reportErr("config init", errUsage("refusing to overwrite existing file %q (delete it first or pass --out=-)", *out))
+		}
+		return reportErr("config init", err)
 	}
-	// 0o600 — the starter config has no secrets, but tightening perms by
-	// default matches the audit path conventions used elsewhere in
-	// the project. Operators can chmod after if they want group/world read.
-	if err := os.WriteFile(*out, []byte(starterConfigYAML), 0o600); err != nil {
+	if _, err := io.WriteString(f, starterConfigYAML); err != nil {
+		_ = f.Close()
+		_ = os.Remove(*out)
+		return reportErr("config init", err)
+	}
+	if err := f.Close(); err != nil {
 		return reportErr("config init", err)
 	}
 	fmt.Fprintf(os.Stderr, "wrote starter config to %s\n", *out)

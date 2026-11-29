@@ -830,3 +830,79 @@ func TestRegistry_Check_NilReceiver(t *testing.T) {
 		t.Errorf("got (%+v, %+v), want zero values", v, ep)
 	}
 }
+
+func TestBreaker_HalfOpenProbeGenerationRace(t *testing.T) {
+	now := time.Date(2026, 7, 8, 12, 0, 0, 0, time.UTC)
+	threshold := 2
+	b := newBreaker(config.GuardrailEndpoint{
+		Name: "g",
+		Breaker: config.GuardrailBreaker{
+			FailureThreshold: &threshold,
+			OpenDuration:     5 * time.Second,
+		},
+	})
+	b.now = func() time.Time { return now }
+
+	// Admit three concurrent calls while closed (gen=0, isProbe=false).
+	ok1, gen1, probe1 := b.allow()
+	ok2, gen2, probe2 := b.allow()
+	ok3, gen3, probe3 := b.allow()
+	if !ok1 || !ok2 || !ok3 || probe1 || probe2 || probe3 {
+		t.Fatalf("expected closed calls allowed without probe: (%v,%v) (%v,%v) (%v,%v)", ok1, probe1, ok2, probe2, ok3, probe3)
+	}
+
+	// Two failures trip the breaker.
+	b.recordFailure(gen1, probe1, errors.New("fail 1"))
+	b.recordFailure(gen2, probe2, errors.New("fail 2"))
+
+	// Advance past openFor and admit the single half-open probe.
+	now = now.Add(6 * time.Second)
+	okProbe, genProbe, isProbe := b.allow()
+	if !okProbe || !isProbe {
+		t.Fatalf("expected half-open probe admitted, got ok=%v isProbe=%v", okProbe, isProbe)
+	}
+
+	// Concurrent caller must be blocked while probe is in flight.
+	if ok, _, _ := b.allow(); ok {
+		t.Fatal("second concurrent half-open probe must be rejected")
+	}
+
+	// Stale pre-transition call (gen3) finishing as abandoned, success, or failure
+	// must NOT clear b.probing or mutate the half-open state.
+	b.recordAbandoned(gen3, probe3)
+	if ok, _, _ := b.allow(); ok {
+		t.Fatal("stale recordAbandoned must not clear active probe slot")
+	}
+	b.recordSuccess(gen3, probe3)
+	if ok, _, _ := b.allow(); ok {
+		t.Fatal("stale recordSuccess must not close breaker or clear active probe slot")
+	}
+	b.recordFailure(gen3, probe3, errors.New("stale fail"))
+	if ok, _, _ := b.allow(); ok {
+		t.Fatal("stale recordFailure must not clear active probe slot")
+	}
+
+	// Active probe abandoned releases the probe slot so a fresh probe can run.
+	b.recordAbandoned(genProbe, isProbe)
+	okProbe2, genProbe2, isProbe2 := b.allow()
+	if !okProbe2 || !isProbe2 || genProbe2 == genProbe {
+		t.Fatalf("expected new probe after active probe abandoned: ok=%v isProbe=%v gen=%d (prev=%d)", okProbe2, isProbe2, genProbe2, genProbe)
+	}
+
+	// Active probe failure re-opens the breaker for another window.
+	b.recordFailure(genProbe2, isProbe2, errors.New("probe failed"))
+	if ok, _, _ := b.allow(); ok {
+		t.Fatal("breaker must be open after failed probe")
+	}
+
+	// Advance past openFor, admit probe, and succeed → breaker closes.
+	now = now.Add(6 * time.Second)
+	okProbe3, genProbe3, isProbe3 := b.allow()
+	if !okProbe3 || !isProbe3 {
+		t.Fatalf("expected probe after second open window, got ok=%v isProbe=%v", okProbe3, isProbe3)
+	}
+	b.recordSuccess(genProbe3, isProbe3)
+	if ok, _, probe := b.allow(); !ok || probe {
+		t.Fatalf("expected closed breaker after probe success, got ok=%v probe=%v", ok, probe)
+	}
+}

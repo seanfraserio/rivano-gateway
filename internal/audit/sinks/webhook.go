@@ -197,6 +197,13 @@ func (s *WebhookSink) Close() error {
 	return nil
 }
 
+type permanentWebhookError struct {
+	err error
+}
+
+func (e permanentWebhookError) Error() string { return e.err.Error() }
+func (e permanentWebhookError) Unwrap() error { return e.err }
+
 func (s *WebhookSink) postWithRetry(ctx context.Context, body []byte) error {
 	var last error
 	wait := s.cfg.Retry.InitialInterval
@@ -204,6 +211,10 @@ func (s *WebhookSink) postWithRetry(ctx context.Context, body []byte) error {
 		err := s.post(ctx, body)
 		if err == nil {
 			return nil
+		}
+		var perm permanentWebhookError
+		if errors.As(err, &perm) {
+			return err
 		}
 		last = err
 		if attempt == s.cfg.Retry.MaxAttempts {
@@ -235,7 +246,7 @@ func nextRetryInterval(current, max time.Duration, backoff string) time.Duration
 func (s *WebhookSink) post(ctx context.Context, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, s.cfg.Method, s.cfg.URL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return permanentWebhookError{err: err}
 	}
 	req.Header.Set("Content-Type", "application/x-ndjson")
 	for k, v := range s.cfg.Headers {
@@ -256,11 +267,14 @@ func (s *WebhookSink) post(ctx context.Context, body []byte) error {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		// CheckRedirect refuses to follow, so a 3xx arrives here. Treat it as a
-		// delivery failure and name the cause: the endpoint must be final.
-		return fmt.Errorf("webhook %s: redirects are not followed; configure the final endpoint URL", resp.Status)
+		// permanent delivery failure and name the cause: the endpoint must be final.
+		return permanentWebhookError{err: fmt.Errorf("webhook %s: redirects are not followed; configure the final endpoint URL", resp.Status)}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
-	return fmt.Errorf("webhook %s", resp.Status)
+	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return fmt.Errorf("webhook %s", resp.Status)
+	}
+	return permanentWebhookError{err: fmt.Errorf("webhook %s", resp.Status)}
 }
